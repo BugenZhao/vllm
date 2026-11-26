@@ -7,6 +7,7 @@ mod config;
 mod error;
 mod fingerprint;
 mod grpc;
+mod kv_transfer;
 mod listener;
 mod lora;
 mod middleware;

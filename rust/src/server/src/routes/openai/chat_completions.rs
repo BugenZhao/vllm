@@ -31,6 +31,7 @@ use self::convert::{ResponseOptions, prepare_chat_request};
 pub(crate) use self::types::ChatCompletionRequest;
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, chat_request_error, engine_error};
+use crate::kv_transfer::RemotePrefillGuard;
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::chat_completions::types::{
     AssistantRole, ChatCompletionChoice, ChatCompletionMessage, ChatCompletionResponse,
@@ -79,6 +80,12 @@ pub async fn chat_completions(
     let stream = body.stream;
     let request_context =
         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
+    let mut remote_prefill = RemotePrefillGuard::arm(
+        &state,
+        &request_context.request_id,
+        request_context.data_parallel_rank,
+        body.kv_transfer_params.as_ref(),
+    );
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
@@ -110,6 +117,7 @@ pub async fn chat_completions(
         .instrument(request_span.clone())
         .await
         .map_err(|error| chat_request_error("failed to submit chat request", error))?;
+    remote_prefill.disarm();
 
     if stream {
         let chunk_streams = chat_streams

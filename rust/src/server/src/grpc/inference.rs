@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,6 +21,7 @@ use vllm_text::{
 
 use super::convert::{self, ResponseOpts};
 use super::{InferenceServer, pb};
+use crate::kv_transfer::RemotePrefillGuard;
 use crate::state::AppState;
 
 pub(crate) type InferenceGrpcService = InferenceServer<InferenceServiceImpl>;
@@ -33,6 +35,7 @@ pub struct InferenceServiceImpl {
 
 struct PreparedGrpcRequest {
     text_request: TextRequest,
+    remote_prefill: RemotePrefillGuard,
     request_span: Span,
     started_at: Instant,
 }
@@ -114,6 +117,19 @@ impl InferenceServiceImpl {
             proto_request.request_id = Uuid::new_v4().to_string();
         }
         let request_id = proto_request.request_id.clone();
+        let kv_transfer_params: Option<HashMap<_, _>> = (proto_request.kv.as_ref())
+            .and_then(|kv| kv.kv_transfer_params.as_ref())
+            .map(|params| {
+                (params.fields.iter())
+                    .map(|(key, value)| (key.clone(), convert::proto_value_to_json(value)))
+                    .collect()
+            });
+        let remote_prefill = RemotePrefillGuard::arm(
+            &self.state,
+            &request_id,
+            data_parallel_rank,
+            kv_transfer_params.as_ref(),
+        );
         let model = if proto_request.model.is_empty() {
             self.state.primary_model_name().to_string()
         } else {
@@ -191,6 +207,7 @@ impl InferenceServiceImpl {
 
         Ok(PreparedGrpcRequest {
             text_request,
+            remote_prefill,
             request_span,
             started_at,
         })
@@ -226,6 +243,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
             text_request,
+            mut remote_prefill,
             request_span,
             started_at,
         } = self.prepare_request(proto_req, data_parallel_rank, false, "Generate").await?;
@@ -238,6 +256,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
+        remote_prefill.disarm();
 
         let collected = stream
             .collect_output()
@@ -292,6 +311,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         let response_opts = ResponseOpts::from_proto(proto_req.response.as_ref());
         let PreparedGrpcRequest {
             text_request,
+            mut remote_prefill,
             request_span,
             started_at,
         } = self
@@ -306,6 +326,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             .instrument(request_span.clone())
             .await
             .map_err(|error| log_text_error(&request_span, started_at, "submission", error))?;
+        remote_prefill.disarm();
 
         let response_stream =
             generate_stream_responses(stream, response_opts, request_span.clone(), started_at)

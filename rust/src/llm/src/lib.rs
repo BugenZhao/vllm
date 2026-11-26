@@ -46,6 +46,7 @@ pub use weight_versions::{WeightVersionSpan, WeightVersions};
 use crate::admission::{Admission, AdmissionGuard};
 use crate::inflight::InflightRequests;
 use crate::log_stats::StatsLogger;
+use crate::request::engine_request_id;
 use crate::request_metrics::{
     ParallelSamplingStats, RequestMetricHandles, RequestMetricsTracker,
     resolve_request_metric_handles,
@@ -131,6 +132,17 @@ pub trait Llm: Any + Send + Sync {
     /// Abort in-flight requests by their external (user-supplied) request ids.
     /// An empty slice aborts every in-flight request.
     async fn abort(&self, external_ids: &[String]) -> Result<()>;
+
+    /// Tell the engine that a request carrying `kv_transfer_params` was
+    /// rejected before it was submitted, so that the KV connector releases
+    /// what it holds for the request, such as prefill blocks pinned on the
+    /// remote prefill node of a P/D decode request.
+    async fn notify_kv_transfer_request_rejected(
+        &self,
+        request_id: &str,
+        kv_transfer_params: serde_json::Value,
+        data_parallel_rank: Option<u32>,
+    ) -> Result<()>;
 
     /// Shut down and stop background tasks.
     async fn shutdown(self: Box<Self>) -> Result<()>;
@@ -437,6 +449,44 @@ impl EngineCoreLlm {
         Ok(())
     }
 
+    /// Submit a stub request that engine-core aborts on arrival, so that the KV
+    /// connector's `request_finished` hook releases what it holds for a
+    /// request rejected before submission. It bypasses admission, since it is
+    /// cleanup rather than new work, and always gets a random ID suffix, so it
+    /// cannot collide with an in-flight request reusing the external ID.
+    ///
+    /// Original Python definition:
+    /// <https://github.com/vllm-project/vllm/blob/f9d1824a770f01e681fef8adb4b4bbe506e080aa/vllm/v1/engine/async_llm.py#L993-L1019>
+    pub async fn notify_kv_transfer_request_rejected(
+        &self,
+        request_id: &str,
+        kv_transfer_params: serde_json::Value,
+        data_parallel_rank: Option<u32>,
+    ) -> Result<()> {
+        let request = EngineCoreRequest {
+            request_id: engine_request_id(request_id, true),
+            prompt_token_ids: Some(vec![0].into()),
+            sampling_params: Some(EngineCoreSamplingParams {
+                max_tokens: 1,
+                watermarking: false,
+                extra_args: Some(HashMap::from([(
+                    "kv_transfer_params".to_owned(),
+                    kv_transfer_params,
+                )])),
+                ..Default::default()
+            }),
+            arrival_time: current_unix_timestamp_secs(),
+            data_parallel_rank,
+            external_req_id: Some(request_id.to_owned()),
+            abort_immediately: true,
+            ..Default::default()
+        };
+        // Engine-core reports no output for a request it aborts itself, so the
+        // stream is released right away; the abort it sends is a no-op there.
+        drop(self.client.call(request).await?);
+        Ok(())
+    }
+
     /// Shut down the underlying engine-core client and its background tasks.
     pub async fn shutdown(self) -> Result<()> {
         self.client.shutdown().await?;
@@ -473,6 +523,21 @@ impl Llm for EngineCoreLlm {
 
     async fn abort(&self, external_ids: &[String]) -> Result<()> {
         EngineCoreLlm::abort(self, external_ids).await
+    }
+
+    async fn notify_kv_transfer_request_rejected(
+        &self,
+        request_id: &str,
+        kv_transfer_params: serde_json::Value,
+        data_parallel_rank: Option<u32>,
+    ) -> Result<()> {
+        EngineCoreLlm::notify_kv_transfer_request_rejected(
+            self,
+            request_id,
+            kv_transfer_params,
+            data_parallel_rank,
+        )
+        .await
     }
 
     async fn shutdown(self: Box<Self>) -> Result<()> {
