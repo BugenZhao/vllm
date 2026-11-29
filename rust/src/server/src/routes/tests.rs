@@ -7005,6 +7005,13 @@ async fn selected_logprobs_reach_engine_and_both_openai_response_modes() {
                                                     logprob: -5.0,
                                                     rank: 30,
                                                 },
+                                                // Padding up to a wider batch-mate's
+                                                // row, cut before it reaches a route.
+                                                TokenLogprob {
+                                                    token_id: 0,
+                                                    logprob: f32::NEG_INFINITY,
+                                                    rank: 4,
+                                                },
                                             ],
                                         }],
                                     }),

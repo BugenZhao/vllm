@@ -382,6 +382,8 @@ impl EngineCoreLlm {
         let prompt_len = prompt_token_ids.len() as u32;
         let watermark_requested =
             (engine_request.sampling_params.as_ref()).is_some_and(|p| p.watermarking);
+        let sample_logprobs_width =
+            (engine_request.sampling_params.as_ref()).and_then(output::sample_logprobs_width);
 
         let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
 
@@ -401,6 +403,7 @@ impl EngineCoreLlm {
         Ok(GenerateOutputStream::new(
             prompt_token_ids.clone(),
             remote_prefill_cached_tokens,
+            sample_logprobs_width,
             stream,
             request_metrics,
             guard,

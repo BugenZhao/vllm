@@ -587,6 +587,71 @@ async fn collect_output_aggregates_raw_tokens_logprobs_and_terminal_metadata() {
     );
 }
 
+/// The engine gathers sample logprobs at the widest request in its batch, so a
+/// narrower request's rows come back with extra candidates. The stream cuts
+/// each row to the sampled token plus the `logprobs` the request asked for.
+#[tokio::test]
+async fn sample_logprobs_rows_are_cut_to_the_requested_width() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = b"engine-logprobs-width".to_vec();
+
+    // A row as wide as a batch-mate's `logprobs: 3`: the sampled token, then
+    // the top 3.
+    let batch_width_row = |sampled_token_id: u32| PositionLogprobs {
+        entries: [sampled_token_id, 90, 91, 92]
+            .into_iter()
+            .enumerate()
+            .map(|(index, token_id)| TokenLogprob {
+                token_id,
+                logprob: -(index as f32),
+                rank: index.max(1) as u32,
+            })
+            .collect(),
+    };
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        move |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output_with_logprobs(
+                            &request.request_id,
+                            vec![33, 44],
+                            Some(EngineCoreFinishReason::Length),
+                            Some(Logprobs {
+                                positions: vec![batch_width_row(33), batch_width_row(44)],
+                            }),
+                            None,
+                        )],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 7, "test-model", &ipc).await;
+    let mut request = sample_generate_request("req-logprobs-width", 2);
+    request.sampling_params.logprobs = Some(1);
+    let collected = llm.generate(request).await.unwrap().collect_output().await.unwrap();
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+
+    let rows: Vec<Vec<u32>> = (collected.logprobs.unwrap().positions.iter())
+        .map(|position| position.entries.iter().map(|entry| entry.token_id).collect())
+        .collect();
+    assert_eq!(rows, vec![vec![33, 90], vec![44, 90]]);
+}
+
 #[tokio::test]
 async fn collect_output_rejects_partial_sampling_mask() {
     let output = vllm_llm::GenerateOutput {

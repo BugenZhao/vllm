@@ -14,6 +14,7 @@ use vllm_engine_core_client::protocol::logprobs::Logprobs;
 use vllm_engine_core_client::protocol::output::{
     EngineCoreFinishReason, RequestError, RequestSpecDecodeMetrics, StopReason,
 };
+use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_engine_core_client::{
@@ -309,6 +310,19 @@ impl GenerateOutput {
     }
 }
 
+/// Entries per sample logprobs row a request asked for: the sampled token
+/// plus Python's `SamplingParams.num_logprobs` candidates (`logprobs`, else one
+/// per `logprob_token_ids` entry). `None` keeps the whole row: `-1` asks for
+/// the full vocabulary, and a request without sample logprobs gets no rows.
+pub(crate) fn sample_logprobs_width(params: &EngineCoreSamplingParams) -> Option<usize> {
+    let num_logprobs = match (params.logprobs, &params.logprob_token_ids) {
+        (Some(num_logprobs), _) => usize::try_from(num_logprobs).ok()?,
+        (None, Some(token_ids)) if !token_ids.is_empty() => token_ids.len(),
+        (None, _) => return None,
+    };
+    Some(num_logprobs + 1)
+}
+
 /// Stream of per-request generate outputs for one request.
 ///
 /// - A normal termination of the stream represents a clean completion of the
@@ -318,6 +332,9 @@ impl GenerateOutput {
 pub struct GenerateOutputStream {
     pending_prompt_info: Option<Box<GeneratePromptInfo>>,
     remote_prefill_cached_tokens: Option<usize>,
+    /// Entries per sample logprobs row this request asked for; `None` keeps
+    /// the whole row. See [`sample_logprobs_width`].
+    sample_logprobs_width: Option<usize>,
     raw_stream: EngineCoreOutputStream,
     request_metrics: RequestMetricsTracker,
     /// Removes this request's external→internal tracking edge on drop. Held for
@@ -331,12 +348,14 @@ impl GenerateOutputStream {
     pub(crate) fn new(
         prompt_token_ids: Arc<[u32]>,
         remote_prefill_cached_tokens: Option<usize>,
+        sample_logprobs_width: Option<usize>,
         raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
         request_guard: RequestGuard,
     ) -> Self {
         Self {
             remote_prefill_cached_tokens,
+            sample_logprobs_width,
             pending_prompt_info: Some(Box::new(GeneratePromptInfo {
                 prompt_token_ids,
                 prompt_logprobs: None,
@@ -392,7 +411,15 @@ impl GenerateOutputStream {
             info.prompt_token_id_logprobs = raw.prompt_token_id_logprobs.map(|logprobs| *logprobs);
         }
 
-        let logprobs = raw.new_logprobs.map(|value| value.into_direct().unwrap());
+        let mut logprobs = raw.new_logprobs.map(|value| value.into_direct().unwrap());
+        // The engine gathers sample logprobs at the widest request in the
+        // batch, so a narrower request's rows carry candidates it did not ask
+        // for. Cut them like Python's `LogprobsProcessor._append_rows`.
+        if let (Some(logprobs), Some(width)) = (&mut logprobs, self.sample_logprobs_width) {
+            for position in &mut logprobs.positions {
+                position.entries.truncate(width);
+            }
+        }
         let sampling_mask = raw.new_sampling_mask.map(|value| value.into_direct().unwrap());
         if let Some(mask) = sampling_mask.as_ref()
             && mask.rows.len() != raw.new_token_ids.len()
@@ -583,5 +610,30 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
 
             unreachable!("generate stream should yield an error instead of closing early")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_logprobs_width_follows_python_num_logprobs() {
+        let width = |logprobs: Option<i32>, logprob_token_ids: Option<Vec<u32>>| {
+            sample_logprobs_width(&EngineCoreSamplingParams {
+                logprobs,
+                logprob_token_ids,
+                ..EngineCoreSamplingParams::for_test()
+            })
+        };
+        // The sampled token plus `logprobs` candidates.
+        assert_eq!(width(Some(0), None), Some(1));
+        assert_eq!(width(Some(2), None), Some(3));
+        // Without `logprobs`, one candidate per requested token ID.
+        assert_eq!(width(None, Some(vec![7, 8, 9])), Some(4));
+        // The full vocabulary, and no sample logprobs at all, keep whole rows.
+        assert_eq!(width(Some(-1), None), None);
+        assert_eq!(width(None, Some(vec![])), None);
+        assert_eq!(width(None, None), None);
     }
 }
