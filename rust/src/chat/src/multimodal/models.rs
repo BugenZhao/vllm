@@ -8,12 +8,16 @@
 //! `llm-multimodal` supports a model, delete its entry in the same change that
 //! bumps the dependency.
 //!
-//! [`DEFAULT_ITEM_LIMITS`] holds vLLM's own per-model serving defaults, which
-//! stay here whichever crate provides the spec.
+//! [`DEFAULT_ITEM_LIMITS`] and [`DEFAULT_IMAGE_PROCESSOR_CONFIG`] hold vLLM's
+//! own per-model serving defaults, which stay here whichever crate provides
+//! the spec.
 
 use std::sync::LazyLock;
 
-use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
+use llm_multimodal::{
+    EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, PreProcessorConfig,
+};
+use serde_json::Value;
 
 use super::MmModality;
 
@@ -52,6 +56,36 @@ const DEFAULT_ITEM_LIMITS: &[(&str, MmModality, usize)] = &[
     ("qwen3_5_moe", MmModality::Video, 32),
     ("qwen4_exp", MmModality::Video, 32),
 ];
+
+/// `(model_type, key, value)` image processor config values that Python's
+/// processing for the same architecture uses where the checkpoint and
+/// `--mm-processor-kwargs` leave the key unset or null, in place of the
+/// `llm-multimodal` processor's default.
+const DEFAULT_IMAGE_PROCESSOR_CONFIG: &[(&str, &str, f64)] = &[
+    // Python's Inkling `DEFAULT_RESCALE_IMAGE_FRAC`: a 2x long-edge upscale
+    // before patchifying, where the upstream processor defaults to none.
+    ("inkling_mm_model", "rescale_image_frac", 2.0),
+];
+
+/// Fill vLLM's image processor config defaults for a loaded model into
+/// `config`, keeping the values it already sets.
+pub(super) fn apply_default_image_processor_config(
+    metadata: &ModelMetadata<'_>,
+    config: &mut PreProcessorConfig,
+) {
+    let Some(model_type) = metadata.config_model_type() else {
+        return;
+    };
+    for &(_, key, default) in DEFAULT_IMAGE_PROCESSOR_CONFIG
+        .iter()
+        .filter(|&&(default_model_type, ..)| default_model_type == model_type)
+    {
+        let value = config.extra.entry(key.to_owned()).or_insert(Value::Null);
+        if value.is_null() {
+            *value = default.into();
+        }
+    }
+}
 
 /// The default item cap per prompt for `modality` of a loaded model, if its
 /// architecture has one.

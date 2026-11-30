@@ -581,14 +581,17 @@ impl MultimodalModelInfo {
             return Ok(None);
         };
 
+        let mut image_config = resolve_processor_config_overrides(
+            preprocessor_config,
+            mm_processor_kwargs,
+            "images_kwargs",
+        )?;
+        models::apply_default_image_processor_config(&context.metadata(), &mut image_config);
+
         Self::from_loaded(
             context,
             model_spec,
-            resolve_processor_config_overrides(
-                preprocessor_config,
-                mm_processor_kwargs,
-                "images_kwargs",
-            )?,
+            image_config,
             resolve_processor_config_overrides(
                 video_preprocessor_config,
                 mm_processor_kwargs,
@@ -2470,6 +2473,64 @@ mod tests {
         assert_eq!(
             info.context.tokenizer().decode(&token_ids, false).unwrap(),
             "<|vid_start|>Time: 0.00s<|video|><|vid_end|>"
+        );
+    }
+
+    /// Inkling images take Python's 2x long-edge upscale, capped at a 2048
+    /// long edge, when the checkpoint sets no `rescale_image_frac` (as the
+    /// public checkpoints do); an explicit value still wins. Expected counts
+    /// are Python's `num_patches` for the same sizes.
+    #[test]
+    fn inkling_image_rescale_defaults_to_python_upscale() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        fs::write(
+            &config,
+            r#"{"model_type":"inkling_mm_model","vision_config":{"decoder_dmodel":64}}"#,
+        )
+        .unwrap();
+        let processor = dir.path().join("processor_config.json");
+        let tokenizer = TestTokenizer::new()
+            .with_regular_token("<|unused_200054|>", 200054)
+            .with_regular_token("<|unused_200053|>", 200053);
+        let images = [(80, 40), (1500, 40), (2400, 40)]
+            .map(|(width, height)| ::image::DynamicImage::new_rgb8(width, height));
+        let num_patches = |image_processor: Value| {
+            fs::write(
+                &processor,
+                json!({"image_processor": image_processor}).to_string(),
+            )
+            .unwrap();
+            let info = MultimodalModelInfo::from_paths(
+                "test-model".to_owned(),
+                Some("inkling_mm_model".to_owned()),
+                MultimodalConfigFiles {
+                    config: Some(&config),
+                    processor_config: Some(&processor),
+                    ..Default::default()
+                },
+                Arc::new(tokenizer.clone()),
+                HashMap::new(),
+                &HashMap::new(),
+            )
+            .unwrap()
+            .unwrap();
+            let processor = &info.image.as_ref().unwrap().processor;
+            images
+                .iter()
+                .map(|image| processor.preprocess(&[image]).unwrap().feature_token_counts[0])
+                .collect::<Vec<_>>()
+        };
+
+        // 80x40 → 160x80; 1500x40 → 2048x55 (capped); 2400x40 is past the cap.
+        assert_eq!(num_patches(json!({"patch_size": 40})), [10, 104, 61]);
+        assert_eq!(
+            num_patches(json!({"patch_size": 40, "rescale_image_frac": null})),
+            [10, 104, 61]
+        );
+        assert_eq!(
+            num_patches(json!({"patch_size": 40, "rescale_image_frac": 1.0})),
+            [3, 38, 61]
         );
     }
 
