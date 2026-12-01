@@ -292,6 +292,7 @@ mod tests {
                 &[],
                 vec![],
                 ToolSearch {
+                    function_declared: false,
                     loaded_tools: vec![tool],
                 },
                 Some(ChatToolChoice::Required),
@@ -361,6 +362,7 @@ mod tests {
             &[],
             vec![],
             ToolSearch {
+                function_declared: false,
                 loaded_tools: vec![tool.clone()],
             },
             None,

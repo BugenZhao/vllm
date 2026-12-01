@@ -581,6 +581,8 @@ pub struct ResolvedToolContext {
 /// `tool_search` tool).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolSearch {
+    /// Whether the tools include the search function the client executes.
+    pub function_declared: bool,
     /// Tools that search results in the history loaded and no other tool
     /// declares. They can be called, so the output parser and grammar know
     /// them, but the prompt does not list them: the search results carry
@@ -1149,6 +1151,7 @@ mod tests {
                 &[],
                 vec![],
                 ToolSearch {
+                    function_declared: false,
                     loaded_tools: vec![chat_tool("loaded")],
                 },
                 tool_choice,
@@ -1170,6 +1173,7 @@ mod tests {
                 &[],
                 vec![chat_tool("loaded")],
                 ToolSearch {
+                    function_declared: false,
                     loaded_tools: vec![chat_tool("loaded")],
                 },
                 None,

@@ -173,6 +173,7 @@ pub(crate) fn prepare_responses_request(
         &messages,
         request_tools,
         ToolSearch {
+            function_declared: tool_names.is_tool_search(TOOL_SEARCH_NAME),
             loaded_tools: loaded_chat_tools,
         },
         requested_tool_choice,
@@ -1209,6 +1210,7 @@ mod tests {
             ]
         );
         assert!(prepared.tool_names.is_tool_search("tool_search"));
+        assert!(prepared.chat_request.tool_context.tool_search.function_declared);
         assert_eq!(
             prepared.tool_names.decode("mcp__github__get_pr_diff"),
             ToolIdentity {

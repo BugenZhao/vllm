@@ -146,6 +146,19 @@ fn rejects_invalid_reasoning_effort() {
         .assert_eq(&error.to_report_string());
 }
 
+/// Like Python's Harmony preamble: a request declaring a client-executed
+/// tool search is a 400 on `tools` from the first request on.
+#[test]
+fn rejects_client_tool_search() {
+    let mut request = ChatRequest::for_test();
+    request.tool_context.tool_search.function_declared = true;
+
+    let error = test_renderer(false).render(&request).unwrap_err();
+
+    expect!["tool type 'tool_search' is not supported."].assert_eq(&error.to_report_string());
+    assert_eq!(error.kind(), ErrorKind::invalid_param("tools"));
+}
+
 #[test]
 fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
     let renderer = HarmonyChatRenderer::with_options(

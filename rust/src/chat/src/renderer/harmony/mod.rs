@@ -128,6 +128,10 @@ impl ChatRenderer for HarmonyChatRenderer {
     /// Render a chat request as [`Prompt::TokenIds`] with template kwargs echoed
     /// for downstream accounting/debugging.
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
+        // Like Python's Harmony preamble, which cannot describe the tool.
+        if request.tool_context.tool_search.function_declared {
+            return Err(Error::UnsupportedToolSearch);
+        }
         let reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?
             .fallback(ReasoningControl::enabled("medium"));
         let effort = to_harmony_reasoning_effort(reasoning.effort())?;

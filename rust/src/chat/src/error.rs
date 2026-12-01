@@ -187,6 +187,8 @@ pub enum Error {
     ToolReferenceNotFound { name: String },
     #[error("at least one tool must have defer_loading=false; all tools cannot be deferred")]
     AllToolsDeferred,
+    #[error("tool type 'tool_search' is not supported.")]
+    UnsupportedToolSearch,
     #[error("failed to build output grammar")]
     OutputGrammar {
         #[source]
@@ -217,9 +219,9 @@ impl Error {
                 ErrorKind::invalid_param("continue_final_message")
             }
             Self::InvalidReasoningEffort(_) => ErrorKind::invalid_param("reasoning_effort"),
-            Self::DuplicateToolName { .. } | Self::AllToolsDeferred => {
-                ErrorKind::invalid_param("tools")
-            }
+            Self::DuplicateToolName { .. }
+            | Self::AllToolsDeferred
+            | Self::UnsupportedToolSearch => ErrorKind::invalid_param("tools"),
             Self::ToolChoiceRequiresTools | Self::ToolChoiceFunctionNotFound { .. } => {
                 ErrorKind::invalid_param("tool_choice")
             }
