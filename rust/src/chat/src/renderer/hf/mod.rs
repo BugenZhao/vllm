@@ -19,6 +19,7 @@ use self::template::{CompiledChatTemplate, TemplateContext, request_template_fue
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::tool_search::ToolReferenceSupport;
 use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
 };
@@ -29,6 +30,7 @@ mod format;
 mod generation;
 mod template;
 mod tojson;
+mod tool_reference;
 
 pub use template::{load_chat_template, resolve_chat_template};
 
@@ -235,18 +237,23 @@ impl HfChatRenderer {
             .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
             .transpose()
             .map_err(request_template_error)?;
-        let model_template = if request.tools().is_empty() {
+        let template = override_template
+            .as_ref()
+            .or(self.model_template(request))
+            .ok_or(Error::MissingChatTemplate)?;
+
+        self.apply_chat_template_inner(template, request)
+    }
+
+    /// The model's template for `request`: its `tool_use` template when the
+    /// request has tools and the model has one, else its default template.
+    fn model_template(&self, request: &ChatRequest) -> Option<&CompiledChatTemplate> {
+        if request.tools().is_empty() {
             None
         } else {
             self.tool_use_template.as_ref()
         }
-        .or(self.default_template.as_ref());
-        let template = override_template
-            .as_ref()
-            .or(model_template)
-            .ok_or(Error::MissingChatTemplate)?;
-
-        self.apply_chat_template_inner(template, request)
+        .or(self.default_template.as_ref())
     }
 
     fn apply_chat_template_inner(
@@ -323,6 +330,36 @@ impl ChatRenderer for HfChatRenderer {
 
     fn renders_request_chat_template(&self) -> bool {
         true
+    }
+
+    /// Like Python's `_renders_tool_reference`: the model's template shows the
+    /// definition a reference names (probed by rendering one, where Python
+    /// looks for `tool_reference` in the source), and the request's content
+    /// reaches it as parts. A template gets only its declared tools, so the
+    /// all-or-nothing rule applies.
+    ///
+    /// The model's template decides, as in Python: a request's own template
+    /// (never set by the Responses route) is not probed. Template kwargs that
+    /// replace `tools` would hide the tools the references name.
+    fn tool_reference_support(&self, request: &ChatRequest) -> ToolReferenceSupport {
+        let Some(template) = self.model_template(request) else {
+            return ToolReferenceSupport::None;
+        };
+        let replaces_tools = self.default_template_kwargs.contains_key("tools")
+            || request.chat_options.template_kwargs.contains_key("tools");
+        let probe = ProbeContext {
+            special_tokens: self.special_tokens.as_ref(),
+            template_kwargs: Some(&self.default_template_kwargs),
+        };
+        if !replaces_tools
+            && template.renders_tool_references(&probe)
+            && template.content_format_for(&template.developer_role().lower(&request.messages))
+                == ChatTemplateContentFormat::OpenAi
+        {
+            ToolReferenceSupport::Declared
+        } else {
+            ToolReferenceSupport::None
+        }
     }
 }
 
@@ -734,6 +771,8 @@ mod tests {
     use super::developer::tests::ALTERNATING_TURNS;
     use super::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
     use crate::EffortValue;
+    use crate::renderer::render_request;
+    use crate::renderer::test_utils::{tool, tool_search_result_request};
     use crate::request::{
         ChatContentPart, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice,
         GenerationPromptMode, ResolvedToolContext,
@@ -786,6 +825,84 @@ mod tests {
         assert_eq!(rendered, "2:developer:lookup:lookup");
         assert_eq!(request.tool_choice(), &ChatToolChoice::Auto);
         assert_eq!(request.tools().len(), 1);
+    }
+
+    /// Tool search results on HF templates follow Python's rule: a template
+    /// that shows referenced definitions (GLM-5.3) gets a result as references
+    /// when it declares every tool the result loaded, and as schema lines
+    /// otherwise; one that does not (Qwen3) always gets schema lines. Loaded
+    /// tools never join the template's tools, so the prompt up to the user
+    /// turn is the same before and after the search.
+    #[test]
+    fn tool_search_results_follow_the_template() {
+        const GLM_5_3_TEMPLATE: &str = include_str!("../glm5_next/fixtures/glm_5_3.jinja");
+        let get_weather = |defer_loading| {
+            tool(
+                "get_weather",
+                "Weather",
+                serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+                defer_loading,
+            )
+        };
+        for (template, declared, references) in [
+            (GLM_5_3_TEMPLATE, true, true),
+            (GLM_5_3_TEMPLATE, false, false),
+            (QWEN3_0_6B_TEMPLATE, true, false),
+        ] {
+            let renderer = HfChatRenderer::new(
+                Some(template.to_string()),
+                HashMap::new(),
+                None,
+                ChatTemplateContentFormatOption::Auto,
+            )
+            .unwrap();
+            let render = |searched| {
+                let (declared, loaded) = if declared {
+                    (vec![get_weather(true)], vec![])
+                } else {
+                    (vec![], vec![get_weather(false)])
+                };
+                let request =
+                    tool_search_result_request(declared, loaded, &["get_weather"], searched);
+                let prompt = render_request(&renderer, &request).unwrap().prompt;
+                prompt.into_text().unwrap()
+            };
+            let before = render(false);
+            let after = render(true);
+
+            let user_turn_end = |prompt: &str| {
+                prompt.find("weather in Paris?").unwrap() + "weather in Paris?".len()
+            };
+            assert_eq!(
+                after[..user_turn_end(&after)],
+                before[..user_turn_end(&before)]
+            );
+            assert_eq!(
+                !after.contains("SCHEMA LINES OF"),
+                references,
+                "declared={declared}: {after}"
+            );
+            if references {
+                assert!(after.contains(r#""name": "get_weather""#), "{after}");
+            }
+        }
+
+        // Template kwargs that replace `tools` hide the tools references name.
+        let renderer = HfChatRenderer::new(
+            Some(GLM_5_3_TEMPLATE.to_string()),
+            HashMap::new(),
+            None,
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let mut request =
+            tool_search_result_request(vec![get_weather(true)], vec![], &["get_weather"], true);
+        request
+            .chat_options
+            .template_kwargs
+            .insert("tools".to_string(), serde_json::json!([]));
+        let prompt = render_request(&renderer, &request).unwrap().prompt.into_text().unwrap();
+        assert!(prompt.contains("SCHEMA LINES OF"), "{prompt}");
     }
 
     fn render(template: Option<&str>, request: &ChatRequest) -> Result<String> {

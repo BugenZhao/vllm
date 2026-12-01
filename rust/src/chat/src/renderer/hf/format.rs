@@ -337,7 +337,7 @@ pub(super) fn probe_message(
     }
 }
 
-fn text_parts(texts: &[&str]) -> TemplateContent {
+pub(super) fn text_parts(texts: &[&str]) -> TemplateContent {
     TemplateContent::OpenAi(
         texts
             .iter()

@@ -13,6 +13,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::iter;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ use super::format::{
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
+use super::tool_reference::probe_renders_tool_references;
 use crate::renderer::hf::{TemplateMessage, TemplateTool};
 use crate::request::ChatMessage;
 
@@ -189,6 +191,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Probed on first use: only requests with tool search results ask.
+    renders_tool_references: OnceLock<bool>,
 }
 
 /// How a template's content format is chosen.
@@ -235,6 +239,7 @@ impl CompiledChatTemplate {
             env,
             content_format,
             developer_role,
+            renders_tool_references: OnceLock::new(),
         })
     }
 
@@ -255,6 +260,14 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Whether this template shows the definition of a tool that a
+    /// `tool_reference` part names, probed with `probe` on first use.
+    pub fn renders_tool_references(&self, probe: &ProbeContext<'_>) -> bool {
+        *self
+            .renders_tool_references
+            .get_or_init(|| probe_renders_tool_references(&|ctx| render(&self.env, ctx), probe))
     }
 }
 
