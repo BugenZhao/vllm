@@ -10,15 +10,21 @@
 //! each namespaced function as one flat `<namespace>__<name>` function tool,
 //! and a call of that flat name is reported with the function name and its
 //! namespace. The flat spelling is defined only by [`ToolIdentity::flat_name`].
+//!
+//! A client-executed `tool_search` tool is shown as a `tool_search` function.
+//! The tools a `tool_search_output` input item loaded can be called, but the
+//! prompt shows them only in that search result, as schema lines.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use itertools::Itertools as _;
+use serde_json_fmt::JsonFormat;
 use vllm_chat::ChatTool;
 
 use super::types::{
     NamespaceTool, NamespacedTool, ResponseInputItem, ResponsesInput, ResponsesTool,
+    ToolSearchExecution, ToolSearchTool,
 };
 use crate::error::{ApiError, bail_invalid_request};
 
@@ -96,6 +102,8 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
                 })),
             }
         }
+        // A tool search tool has no name to merge by.
+        tool_search @ ResponsesTool::ToolSearch(_) => tools.push(tool_search),
     }
 }
 
@@ -109,6 +117,9 @@ fn namespaces_named<'a>(
         _ => None,
     })
 }
+
+/// The function name the model calls a client-executed tool search by.
+pub(super) const TOOL_SEARCH_NAME: &str = "tool_search";
 
 /// A function tool as the client names it: a namespace tool's function
 /// carries its namespace.
@@ -138,36 +149,79 @@ pub(crate) struct ResponsesToolNames {
     /// Flat name of each namespaced function -> byte length of its namespace.
     /// Like Python, a later function with the same flat name wins.
     namespaced: HashMap<String, usize>,
+    /// Whether the request declares a client-executed `tool_search` tool,
+    /// whose calls are reported as `tool_search_call` items.
+    client_tool_search: bool,
 }
 
 impl ResponsesToolNames {
     /// Convert the request tools to the function tools the model is shown, in
-    /// request order, together with the names to map calls back.
-    pub(super) fn convert(tools: &[ResponsesTool]) -> (Vec<ChatTool>, Self) {
-        let mut chat_tools = Vec::with_capacity(tools.len());
-        let mut namespaced = HashMap::new();
+    /// request order, and the tools loaded by tool search (`loaded`, in input
+    /// order) to the ones it can call besides, together with the names to map
+    /// calls back.
+    ///
+    /// Like Python's `_undeclared_tools`, a loaded tool never replaces a
+    /// request tool of the same name. A tool loaded again replaces its earlier
+    /// definition in place, so the latest one wins; another tool loaded under
+    /// a name an earlier one took is skipped.
+    pub(super) fn convert(
+        tools: &[ResponsesTool],
+        loaded: &[ResponsesTool],
+    ) -> Result<ConvertedTools, ApiError> {
+        let mut names = Self::default();
+        let mut request_tools = Vec::with_capacity(tools.len());
         for tool in tools {
             match tool {
-                ResponsesTool::Function(function) => {
-                    chat_tools.push(ChatTool::from(function.clone()));
+                ResponsesTool::ToolSearch(tool_search) => {
+                    request_tools.push(tool_search_function(tool_search)?);
+                    names.client_tool_search = true;
                 }
-                ResponsesTool::Namespace(namespace) => {
-                    for NamespacedTool::Function(function) in &namespace.tools {
-                        let identity = ToolIdentity {
-                            namespace: Some(&namespace.name),
-                            name: &function.name,
-                        };
-                        let flat_name = identity.flat_name().into_owned();
-                        namespaced.insert(flat_name.clone(), namespace.name.len());
-                        chat_tools.push(ChatTool {
-                            name: flat_name,
-                            ..ChatTool::from(function.clone())
-                        });
+                tool => {
+                    for (chat_tool, namespace_len) in flatten(tool) {
+                        names.record(&chat_tool, namespace_len);
+                        request_tools.push(chat_tool);
                     }
                 }
             }
         }
-        (chat_tools, Self { namespaced })
+        let declared = request_tools.iter().map(|tool| tool.name.as_str()).collect::<HashSet<_>>();
+        let mut loaded_tools = Vec::new();
+        // Index in `loaded_tools` and namespace length of each loaded name.
+        let mut loaded_names = HashMap::new();
+        for tool in loaded {
+            for (chat_tool, namespace_len) in flatten(tool) {
+                if declared.contains(chat_tool.name.as_str()) {
+                    continue;
+                }
+                match loaded_names.get(&chat_tool.name) {
+                    Some(&(index, len)) if len == namespace_len => loaded_tools[index] = chat_tool,
+                    Some(_) => {}
+                    None => {
+                        names.record(&chat_tool, namespace_len);
+                        loaded_names
+                            .insert(chat_tool.name.clone(), (loaded_tools.len(), namespace_len));
+                        loaded_tools.push(chat_tool);
+                    }
+                }
+            }
+        }
+        Ok(ConvertedTools {
+            request_tools,
+            loaded_tools,
+            names,
+        })
+    }
+
+    /// Record the namespace of a shown namespaced function.
+    fn record(&mut self, tool: &ChatTool, namespace_len: Option<usize>) {
+        if let Some(namespace_len) = namespace_len {
+            self.namespaced.insert(tool.name.clone(), namespace_len);
+        }
+    }
+
+    /// Whether a called tool name is the client-executed tool search.
+    pub(super) fn is_tool_search(&self, called_name: &str) -> bool {
+        self.client_tool_search && called_name == TOOL_SEARCH_NAME
     }
 
     /// The identity of a called tool name. Names of other tools pass through
@@ -185,7 +239,8 @@ impl ResponsesToolNames {
         }
     }
 
-    /// Resolve a named tool choice to the name the model sees.
+    /// Resolve a named tool choice to the name the model sees, among the
+    /// tools it is shown (`shown`, deduplicated).
     ///
     /// An exact tool name (including a flat `<namespace>__<name>`) wins;
     /// otherwise a function name defined in exactly one namespace selects
@@ -193,35 +248,18 @@ impl ResponsesToolNames {
     pub(super) fn resolve_choice(
         &self,
         name: String,
-        tools: &[ResponsesTool],
+        shown: &[&ChatTool],
     ) -> Result<String, ApiError> {
-        let is_exact = self.namespaced.contains_key(&name)
-            || tools.iter().any(
-                |tool| matches!(tool, ResponsesTool::Function(function) if function.name == name),
-            );
-        if is_exact {
+        if shown.iter().any(|tool| tool.name == name) {
             return Ok(name);
         }
-        let mut candidates = tools
+        let mut candidates = shown
             .iter()
-            .filter_map(|tool| match tool {
-                ResponsesTool::Namespace(namespace) => Some(namespace),
-                ResponsesTool::Function(_) => None,
+            .filter(|tool| {
+                let identity = self.decode(&tool.name);
+                identity.namespace.is_some() && identity.name == name
             })
-            .flat_map(|namespace| {
-                namespace
-                    .tools
-                    .iter()
-                    .filter(|NamespacedTool::Function(function)| function.name == name)
-                    .map(|_| {
-                        ToolIdentity {
-                            namespace: Some(&namespace.name),
-                            name: &name,
-                        }
-                        .flat_name()
-                        .into_owned()
-                    })
-            })
+            .map(|tool| tool.name.clone())
             .collect_vec();
         match candidates.len() {
             0 => bail_invalid_request!(
@@ -237,6 +275,118 @@ impl ResponsesToolNames {
             ),
         }
     }
+}
+
+/// The function tools of a Responses request, as the model is shown them.
+pub(super) struct ConvertedTools {
+    /// The request's tools, in request order.
+    pub request_tools: Vec<ChatTool>,
+    /// The tools that tool search results in the input loaded and the request
+    /// does not declare, which the model can call but the prompt does not list.
+    pub loaded_tools: Vec<ChatTool>,
+    pub names: ResponsesToolNames,
+}
+
+/// The functions a `tool_search_output` item loaded, in order, named as the
+/// model calls them. A tool search cannot load another tool search tool.
+pub(super) fn loaded_functions(tools: &[ResponsesTool]) -> Result<Vec<ChatTool>, ApiError> {
+    if tools.iter().any(|tool| matches!(tool, ResponsesTool::ToolSearch(_))) {
+        bail_invalid_request!(
+            param = "input",
+            "tool_search_output can load only function and namespace tools."
+        );
+    }
+    Ok(tools.iter().flat_map(flatten).map(|(tool, _)| tool).collect())
+}
+
+/// The tool message of a search result: one JSON schema per loaded function,
+/// as Python's `render_loaded_tools` writes them (a Responses function tool
+/// without `strict` and `defer_loading`, dumped by `json.dumps`).
+pub(super) fn schema_lines(tools: &[ChatTool]) -> String {
+    let format = JsonFormat::new()
+        .comma(", ")
+        .expect("literal comma separator is valid JSON")
+        .colon(": ")
+        .expect("literal colon separator is valid JSON")
+        .ascii(false);
+    tools
+        .iter()
+        .map(|tool| {
+            let mut schema = serde_json::Map::new();
+            schema.insert("name".to_string(), tool.name.clone().into());
+            if !tool.parameters.is_null() {
+                schema.insert("parameters".to_string(), tool.parameters.clone());
+            }
+            schema.insert("type".to_string(), "function".into());
+            if let Some(description) = &tool.description {
+                schema.insert("description".to_string(), description.clone().into());
+            }
+            format.format_to_string(&schema).expect("a JSON object serializes")
+        })
+        .join("\n")
+}
+
+/// The flat function tools of one function or namespace tool, each with the
+/// byte length of its namespace when it has one.
+fn flatten(tool: &ResponsesTool) -> Vec<(ChatTool, Option<usize>)> {
+    match tool {
+        ResponsesTool::Function(function) => vec![(ChatTool::from(function.clone()), None)],
+        ResponsesTool::Namespace(namespace) => namespace
+            .tools
+            .iter()
+            .map(|NamespacedTool::Function(function)| {
+                let flat_name = ToolIdentity {
+                    namespace: Some(&namespace.name),
+                    name: &function.name,
+                }
+                .flat_name()
+                .into_owned();
+                let tool = ChatTool {
+                    name: flat_name,
+                    ..ChatTool::from(function.clone())
+                };
+                (tool, Some(namespace.name.len()))
+            })
+            .collect(),
+        ResponsesTool::ToolSearch(_) => {
+            unreachable!("tool search tools are converted or rejected before flattening")
+        }
+    }
+}
+
+/// The function a client-executed tool search is shown to the model as, like
+/// Python's `tool_search_as_function_dict`: the tool's own description and
+/// parameters, or a default search by `query`. Server-executed tool search is
+/// rejected: this frontend executes no tools.
+fn tool_search_function(tool_search: &ToolSearchTool) -> Result<ChatTool, ApiError> {
+    if tool_search.execution != Some(ToolSearchExecution::Client) {
+        bail_invalid_request!(
+            param = "tools",
+            "Only client-executed tool search is supported; set `execution` to \"client\"."
+        );
+    }
+    let description = tool_search.description.clone().unwrap_or_else(|| {
+        "Search for tools that are not loaded yet and load the matching ones.".to_string()
+    });
+    let parameters = tool_search.parameters.clone().unwrap_or_else(|| {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What to search the available tools for."
+                }
+            },
+            "required": ["query"]
+        })
+    });
+    Ok(ChatTool {
+        name: TOOL_SEARCH_NAME.to_string(),
+        description: Some(description),
+        parameters,
+        strict: None,
+        defer_loading: None,
+    })
 }
 
 #[cfg(test)]
@@ -282,13 +432,61 @@ mod tests {
             }
         ]));
 
-        let (shown, _) = ResponsesToolNames::convert(&tools);
+        let shown = ResponsesToolNames::convert(&tools, &[]).unwrap().request_tools;
 
         let names = shown.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["lookup", "crm__get_contact"]);
         assert_eq!(shown[1].description.as_deref(), Some("Get a contact."));
         assert_eq!(shown[1].parameters, json!({"type": "object"}));
         assert_eq!(shown[1].strict, Some(true));
+    }
+
+    /// Like Python's `tool_search_as_function_dict`: a client tool search is
+    /// the `tool_search` function, with its own description and parameters or
+    /// a default search by `query`.
+    #[test]
+    fn client_tool_search_is_shown_as_a_function() {
+        let shown = |tool| {
+            let tools = request_tools(json!([tool]));
+            let shown = ResponsesToolNames::convert(&tools, &[]).unwrap().request_tools;
+            let [tool] = <[ChatTool; 1]>::try_from(shown).expect("one tool");
+            tool
+        };
+
+        expect![[r#"
+            Tool {
+                name: "tool_search",
+                description: Some(
+                    "Search for tools that are not loaded yet and load the matching ones.",
+                ),
+                parameters: Object {
+                    "type": String("object"),
+                    "properties": Object {
+                        "query": Object {
+                            "type": String("string"),
+                            "description": String("What to search the available tools for."),
+                        },
+                    },
+                    "required": Array [
+                        String("query"),
+                    ],
+                },
+                strict: None,
+                defer_loading: None,
+            }
+        "#]]
+        .assert_debug_eq(&shown(
+            json!({"type": "tool_search", "execution": "client"}),
+        ));
+        let parameters = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+        let own = shown(json!({
+            "type": "tool_search",
+            "execution": "client",
+            "description": "Find tools",
+            "parameters": parameters,
+        }));
+        assert_eq!(own.description.as_deref(), Some("Find tools"));
+        assert_eq!(own.parameters, parameters);
     }
 
     #[test]
@@ -307,10 +505,15 @@ mod tests {
 
     #[test]
     fn called_flat_names_resolve_to_the_namespaced_function() {
-        let (_, names) = ResponsesToolNames::convert(&request_tools(json!([
+        let names = ResponsesToolNames::convert(
+            &request_tools(json!([
             {"type": "function", "name": "lookup"},
             namespace("mcp__computer_use", &["get_app_state"]),
-        ])));
+            ])),
+            &[],
+        )
+        .unwrap()
+        .names;
 
         assert_eq!(
             names.decode("mcp__computer_use__get_app_state"),
@@ -334,8 +537,9 @@ mod tests {
             namespace("crm", &["get_contact", "lookup", "search"]),
             namespace("docs", &["search"]),
         ]));
-        let (_, names) = ResponsesToolNames::convert(&tools);
-        let resolve = |name: &str| names.resolve_choice(name.to_string(), &tools);
+        let converted = ResponsesToolNames::convert(&tools, &[]).unwrap();
+        let shown = converted.request_tools.iter().collect_vec();
+        let resolve = |name: &str| converted.names.resolve_choice(name.to_string(), &shown);
 
         assert_eq!(resolve("lookup").unwrap(), "lookup");
         assert_eq!(resolve("crm__lookup").unwrap(), "crm__lookup");
@@ -407,6 +611,7 @@ mod tests {
                         .map(|NamespacedTool::Function(f)| function(f))
                         .join(", ")
                 ),
+                ResponsesTool::ToolSearch(_) => "tool_search".to_string(),
             })
             .collect()
     }

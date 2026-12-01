@@ -3123,13 +3123,23 @@ async fn render_chat_accepts_assistant_turn_without_content() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
+/// A chat backend with `renderer` for a model of `model_type`, over a fake
+/// tokenizer that knows the renderer's `control_tokens`, for tests of the
+/// rendered prompt. The returned directory holds the model files and must
+/// outlive the backend.
+async fn chat_render_backend(
+    model_type: &str,
+    renderer: vllm_chat::RendererSelection,
+    control_tokens: &str,
+) -> (
+    tempfile::TempDir,
+    Arc<vllm_chat::HfChatBackend>,
+    TestTokenizer,
+) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("config.json"),
-        r#"{"model_type":"glm_moe_dsa"}"#,
+        json!({"model_type": model_type}).to_string(),
     )
     .unwrap();
     fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
@@ -3137,21 +3147,15 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
         .await
         .unwrap();
     let mut tokenizer = TestTokenizer::new();
-    for (index, token) in "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> \
-        <think> </think> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> \
-        <tool_response> </tool_response> <|begin_of_image|> <|image|> <|end_of_image|> \
-        <|begin_of_video|> <|video|> <|end_of_video|> <|begin_of_audio|> <|end_of_audio|>"
-        .split_whitespace()
-        .enumerate()
-    {
+    for (index, token) in control_tokens.split_whitespace().enumerate() {
         tokenizer = tokenizer.with_regular_token(token, 256 + index as u32);
     }
     let backend = Arc::new(
         vllm_chat::HfChatBackend::from_resolved_model_files(
             files,
-            "glm-test".into(),
+            "render-test".into(),
             vllm_chat::LoadModelBackendsOptions {
-                renderer: vllm_chat::RendererSelection::Glm5Next,
+                renderer,
                 language_model_only: true,
                 ..Default::default()
             },
@@ -3159,6 +3163,30 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
         )
         .unwrap(),
     );
+    (dir, backend, tokenizer)
+}
+
+/// A GLM-5 (`glm5_next`) chat backend; see [`chat_render_backend`].
+async fn glm5_next_render_backend() -> (
+    tempfile::TempDir,
+    Arc<vllm_chat::HfChatBackend>,
+    TestTokenizer,
+) {
+    chat_render_backend(
+        "glm_moe_dsa",
+        vllm_chat::RendererSelection::Glm5Next,
+        "[gMASK] <sop> <|system|> <|user|> <|assistant|> <|observation|> \
+        <think> </think> <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value> \
+        <tool_response> </tool_response> <|begin_of_image|> <|image|> <|end_of_image|> \
+        <|begin_of_video|> <|video|> <|end_of_video|> <|begin_of_audio|> <|end_of_audio|>",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
+    let (_dir, backend, tokenizer) = glm5_next_render_backend().await;
     for exclude in [false, true] {
         let mut app = build_render_router(Arc::new(RenderState {
             model: "glm-test".into(),

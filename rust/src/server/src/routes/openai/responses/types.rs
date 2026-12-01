@@ -210,6 +210,31 @@ pub enum ResponsesTool {
     /// Function tools grouped under a namespace. The model sees each one as
     /// `<namespace>__<name>`; see `tools.rs`.
     Namespace(NamespaceTool),
+    /// Tool search over deferred tools. Only client execution is supported:
+    /// the model sees a `tool_search` function; see `tools.rs`.
+    ToolSearch(ToolSearchTool),
+}
+
+/// Responses API `tool_search` tool.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSearchTool {
+    #[serde(default)]
+    pub execution: Option<ToolSearchExecution>,
+    /// Description shown to the model for a client-executed tool search.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Parameter schema for a client-executed tool search.
+    #[serde(default)]
+    pub parameters: Option<Value>,
+}
+
+/// Who executes a tool search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSearchExecution {
+    Server,
+    Client,
 }
 
 /// Responses API `namespace` tool.
@@ -413,6 +438,8 @@ pub enum ResponseInputItem {
     /// They are moved into the request tools before the input is converted;
     /// see `tools.rs`.
     AdditionalTools(ResponseInputAdditionalTools),
+    ToolSearchCall(ResponseInputToolSearchCall),
+    ToolSearchOutput(ResponseInputToolSearchOutput),
     ItemReference {},
 }
 
@@ -541,6 +568,44 @@ pub struct ResponseInputAdditionalTools {
     pub tools: Vec<ResponsesTool>,
 }
 
+/// One `tool_search_call` input item (a tool search the model requested).
+/// Every field but `arguments` is optional; see `ToolSearchCallIds` for how a
+/// missing `call_id` is filled.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseInputToolSearchCall {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    /// The search arguments, a JSON value (an object in the shapes clients
+    /// send).
+    pub arguments: Value,
+    /// Not read: a server-executed search replays like a client-executed one.
+    #[serde(default)]
+    pub execution: Option<ToolSearchExecution>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub status: Option<ResponseItemStatus>,
+}
+
+/// One `tool_search_output` input item: the tools a search loaded. Every
+/// field but `tools` is optional; see `ToolSearchCallIds` for how a missing
+/// `call_id` is filled.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseInputToolSearchOutput {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    pub tools: Vec<ResponsesTool>,
+    /// Not read: a server-executed search replays like a client-executed one.
+    #[serde(default)]
+    pub execution: Option<ToolSearchExecution>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub status: Option<ResponseItemStatus>,
+}
+
 /// One `reasoning` input item (assistant reasoning in history).
 ///
 /// `content` carries the full reasoning text; `summary` is used as a
@@ -650,13 +715,25 @@ pub enum ResponseOutputItem {
         #[serde(default)]
         status: Option<ResponseItemStatus>,
     },
+    /// A call of the client-executed `tool_search` tool, for the client to
+    /// run.
+    ToolSearchCall {
+        id: String,
+        call_id: String,
+        execution: ToolSearchExecution,
+        status: ResponseItemStatus,
+        /// The parsed arguments, or the raw text when it is not JSON.
+        arguments: Value,
+    },
 }
 
 impl ResponseOutputItem {
     /// Mark a truncated output item incomplete, matching Python.
     pub(super) fn mark_incomplete(&mut self) {
         match self {
-            Self::Message { status, .. } => *status = ResponseItemStatus::Incomplete,
+            Self::Message { status, .. } | Self::ToolSearchCall { status, .. } => {
+                *status = ResponseItemStatus::Incomplete
+            }
             Self::FunctionCall { status, .. } | Self::Reasoning { status, .. } => {
                 *status = Some(ResponseItemStatus::Incomplete)
             }

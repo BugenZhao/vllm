@@ -1514,3 +1514,290 @@ async fn responses_store_dependent_features_are_rejected() {
     engine_task.await.expect("mock engine task");
     assert_eq!(json["status"], "completed");
 }
+
+fn client_tool_search_tool() -> serde_json::Value {
+    json!({
+        "type": "tool_search",
+        "execution": "client",
+        "description": "Search deferred tools.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+    })
+}
+
+/// Input items of a finished client tool search that loaded one namespaced
+/// GitHub tool, in the shapes Codex sends.
+fn tool_search_history() -> Vec<serde_json::Value> {
+    vec![
+        json!({"role": "user", "content": "diff of PR 1"}),
+        json!({
+            "type": "tool_search_call",
+            "call_id": "call_ts1",
+            "execution": "client",
+            "status": "completed",
+            "arguments": {"query": "pull request diff"}
+        }),
+        json!({
+            "type": "tool_search_output",
+            "call_id": "call_ts1",
+            "execution": "client",
+            "status": "completed",
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__github",
+                "description": "GitHub.",
+                "tools": [{
+                    "type": "function",
+                    "name": "get_pr_diff",
+                    "description": "Fetch a pull request diff.",
+                    "defer_loading": true,
+                    "parameters": {"type": "object", "properties": {"pr_number": {"type": "integer"}}}
+                }]
+            }]
+        }),
+    ]
+}
+
+/// Run one request with the given engine output, returning the response
+/// object and, when streaming, the SSE payloads.
+async fn responses_with_tool_call_output(
+    output: &[u8],
+    request: serde_json::Value,
+    stream: bool,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        vec![(
+            bytes_to_token_ids(output),
+            Some(EngineCoreFinishReason::Stop),
+        )],
+    )
+    .await;
+    let mut request = request;
+    request["stream"] = json!(stream);
+    let response = responses_call(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    if stream {
+        let payloads = sse_json_payloads(&text);
+        let response = payloads.last().expect("terminal event")["response"].clone();
+        (response, payloads)
+    } else {
+        (serde_json::from_str(&text).expect("decode json"), vec![])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_client_tool_search_call_is_a_tool_search_call_item() {
+    for stream in [false, true] {
+        let (json, payloads) = responses_with_tool_call_output(
+            b"<tool_call>\n{\"name\":\"tool_search\", \"arguments\":{\"query\":\"pr diff\"}}\n</tool_call>",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "diff of PR 1",
+                "tools": [client_tool_search_tool()],
+            }),
+            stream,
+        )
+        .await;
+
+        let output = json["output"].as_array().expect("output items");
+        let call = output
+            .iter()
+            .find(|item| item["type"] == "tool_search_call")
+            .unwrap_or_else(|| panic!("tool search call item: {json}"));
+        assert!(call["id"].as_str().unwrap().starts_with("tsc_"), "{json}");
+        assert!(
+            call["call_id"].as_str().unwrap().starts_with("call_"),
+            "{json}"
+        );
+        assert_eq!(call["execution"], "client", "{json}");
+        assert_eq!(call["status"], "completed", "{json}");
+        assert_eq!(call["arguments"], json!({"query": "pr diff"}), "{json}");
+        assert!(
+            !output.iter().any(|item| item["type"] == "function_call"),
+            "{json}"
+        );
+        assert_eq!(json["tools"], json!([client_tool_search_tool()]));
+        if stream {
+            let item_events = payloads
+                .iter()
+                .filter(|payload| payload["item"]["type"] == "tool_search_call")
+                .map(|payload| payload["type"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                item_events,
+                ["response.output_item.added", "response.output_item.done"]
+            );
+            assert!(
+                !payloads.iter().any(|payload| payload["type"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("response.function_call_arguments")),
+                "{payloads:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_tools_loaded_by_tool_search_are_callable_by_namespace() {
+    for stream in [false, true] {
+        let (json, _) = responses_with_tool_call_output(
+            b"<tool_call>\n{\"name\":\"mcp__github__get_pr_diff\", \"arguments\":{\"pr_number\":1}}\n</tool_call>",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": tool_search_history(),
+                "tools": [client_tool_search_tool()],
+            }),
+            stream,
+        )
+        .await;
+
+        let call = json["output"]
+            .as_array()
+            .expect("output items")
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap_or_else(|| panic!("function call item: {json}"));
+        assert_eq!(call["name"], "get_pr_diff", "{json}");
+        assert_eq!(call["namespace"], "mcp__github", "{json}");
+        assert_eq!(call["arguments"], "{\"pr_number\":1}", "{json}");
+        // The echoed tools are the request's own, without the loaded ones.
+        assert_eq!(json["tools"], json!([client_tool_search_tool()]));
+    }
+}
+
+/// The engine prompt of one Responses request through a chat backend from
+/// [`chat_render_backend`].
+async fn responses_engine_prompt(
+    (_dir, backend, tokenizer): (
+        tempfile::TempDir,
+        Arc<vllm_chat::HfChatBackend>,
+        TestTokenizer,
+    ),
+    exclude_tools_when_none: bool,
+    request: serde_json::Value,
+) -> String {
+    let (prompt_tx, prompt_rx) = std::sync::mpsc::channel();
+    // The chat backend renders token IDs with its own tokenizer; the fake text
+    // backend only carries them to the engine.
+    let (app, engine_task) = test_app_with_chat_and_engine_request_check(
+        |llm| {
+            ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend)
+                .with_exclude_tools_when_tool_choice_none(exclude_tools_when_none)
+        },
+        move |request| {
+            let ids = decode_prompt_token_ids(request).expect("prompt token ids");
+            prompt_tx.send(tokenizer.decode(&ids, false).unwrap()).unwrap();
+        },
+    )
+    .await;
+    let response = responses_call(&app, request).await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    engine_task.await.expect("mock engine task");
+    prompt_rx.recv().expect("engine request")
+}
+
+/// End to end through a real renderer (GLM-5): a search result reaches the
+/// prompt as the loaded tools' schema lines, byte for byte as Python writes
+/// them, and the system prompt is the same before and after the search, so
+/// the prompt prefix stays cacheable. With
+/// `--exclude-tools-when-tool-choice-none`, the system prompt lists no tools,
+/// and the search result still carries the schemas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_glm_prompt_carries_loaded_tools_in_the_search_result() {
+    // The loaded tool may also be a deferred request tool, which keeps its
+    // declaration.
+    let declared_github = json!({
+        "type": "namespace",
+        "name": "mcp__github",
+        "description": "GitHub.",
+        "tools": [{"type": "function", "name": "get_pr_diff", "defer_loading": true}]
+    });
+    let schema_line = r#"{"name": "mcp__github__get_pr_diff", "parameters": {"type": "object", "properties": {"pr_number": {"type": "integer"}}}, "type": "function", "description": "Fetch a pull request diff."}"#;
+    for (exclude, extra_tools) in [
+        (false, vec![]),
+        (true, vec![]),
+        (false, vec![declared_github]),
+    ] {
+        let mut tools = vec![client_tool_search_tool()];
+        tools.extend(extra_tools);
+        let request = |input: serde_json::Value| {
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": input,
+                "tools": tools,
+                // The test backend has no GLM tool parser; only the prompt
+                // matters.
+                "tool_choice": "none",
+            })
+        };
+        let before = responses_engine_prompt(
+            glm5_next_render_backend().await,
+            exclude,
+            request(json!("diff of PR 1")),
+        )
+        .await;
+        let after = responses_engine_prompt(
+            glm5_next_render_backend().await,
+            exclude,
+            request(json!(tool_search_history())),
+        )
+        .await;
+
+        let system = |prompt: &str| prompt.split_once("<|user|>").expect("user turn").0.to_string();
+        assert_eq!(system(&after), system(&before), "exclude={exclude}");
+        assert_eq!(
+            system(&after).contains("\"name\": \"tool_search\""),
+            !exclude,
+            "exclude={exclude}: {after}"
+        );
+        assert!(!system(&after).contains("get_pr_diff"), "{after}");
+        assert!(
+            after.contains(&format!("<tool_response>{schema_line}</tool_response>")),
+            "exclude={exclude}: {after}"
+        );
+    }
+}
+
+/// The DeepSeek V3.2 prompt of a request carrying a search result matches the
+/// prompt Python renders for it (`fixtures/deepseek_v32_tool_search.txt`, from
+/// vLLM's `encode_messages` with the messages and tools of
+/// `construct_input_messages` and `template_tools()`) byte for byte from the
+/// tool list on. The tool-calling instructions before it differ in blank
+/// lines between the two encoders, independently of tool search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_deepseek_v32_prompt_with_a_search_result_matches_python() {
+    let (dir, backend, _) = chat_render_backend(
+        "deepseek_v32",
+        vllm_chat::RendererSelection::DeepSeekV32,
+        "",
+    )
+    .await;
+    // The renderer writes text, which the fake text backend tokenizes.
+    let prompt = responses_engine_prompt(
+        (dir, backend, fake_chat_tokenizer()),
+        false,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": tool_search_history(),
+            "tools": [client_tool_search_tool()],
+            "tool_choice": "none",
+        }),
+    )
+    .await;
+
+    fn from_tool_list(prompt: &str) -> &str {
+        &prompt[prompt.find("<functions>").expect("tool list")..]
+    }
+    let python = include_str!("fixtures/deepseek_v32_tool_search.txt");
+    assert_eq!(from_tool_list(&prompt), from_tool_list(python));
+}
