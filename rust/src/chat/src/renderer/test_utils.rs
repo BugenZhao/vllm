@@ -12,7 +12,7 @@ use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
-    GenerationPromptMode, ResolvedToolContext,
+    GenerationPromptMode, ResolvedToolContext, ToolSearch, ToolSearchResult,
 };
 
 /// Options for constructing a [`ChatRequest`] from a fixture file.
@@ -347,4 +347,56 @@ pub(crate) fn tool_search_request(references: &[&str]) -> ChatRequest {
         .template_kwargs
         .insert("thinking".into(), Value::Bool(false));
     request
+}
+
+/// A Responses request with client tool search, as the Responses converter
+/// writes it: `tool_search` and `declared`, the user turn, and, when
+/// `searched`, a search call whose result loaded `found` (declared tools or
+/// ones of `loaded`) as schema lines.
+pub(crate) fn tool_search_result_request(
+    declared: Vec<ChatTool>,
+    loaded: Vec<ChatTool>,
+    found: &[&str],
+    searched: bool,
+) -> ChatRequest {
+    let mut messages = vec![ChatMessage::user("weather in Paris?")];
+    if searched {
+        messages.extend([
+            ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(
+                AssistantToolCall {
+                    id: "call_1".to_string(),
+                    name: "tool_search".to_string(),
+                    arguments: r#"{"query": "weather"}"#.to_string(),
+                },
+            )]),
+            ChatMessage::tool_response(format!("SCHEMA LINES OF {found:?}"), "call_1"),
+        ]);
+    }
+    let mut tools = vec![tool(
+        "tool_search",
+        "Search tools",
+        json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+        false,
+    )];
+    tools.extend(declared);
+    let tool_search = ToolSearch {
+        function_declared: true,
+        loaded_tools: if searched { loaded } else { Vec::new() },
+        results: if searched {
+            vec![ToolSearchResult {
+                message_index: 2,
+                tool_names: found.iter().map(|name| name.to_string()).collect(),
+            }]
+        } else {
+            Vec::new()
+        },
+    };
+    let tool_context =
+        ResolvedToolContext::new_with_tool_search(&messages, tools, tool_search, None, true)
+            .unwrap();
+    ChatRequest {
+        messages,
+        tool_context,
+        ..ChatRequest::for_test()
+    }
 }

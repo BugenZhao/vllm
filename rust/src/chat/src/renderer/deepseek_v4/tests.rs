@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use expect_test::{ExpectFile, expect, expect_file};
-use serde_json::Value;
+use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 
 use super::DeepSeekV4ChatRenderer;
@@ -13,8 +13,10 @@ use crate::EffortValue;
 use crate::error::ErrorKind;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::deepseek_v41::DeepSeekV41ChatRenderer;
+use crate::renderer::render_request as render_with_tool_search;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureRequestOptions, fixture_chat_request, tool, tool_search_request,
+    tool_search_result_request,
 };
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode};
 
@@ -884,4 +886,53 @@ fn tool_references_render_as_tool_names_like_deepseek_recipe() {
     expect_file!["fixtures/tool_search_references.txt"].assert_eq(&render_request(
         &tool_search_request(&["get_weather", "get_time"]),
     ));
+}
+
+/// A Responses tool search result on V4: when the result loaded declared
+/// tools only, it is their names (V4 lists declared tools up front); once it
+/// loaded an undeclared one, all of it is schema lines and the loaded tool
+/// stays unlisted. Either way the system prompt is the same before and after
+/// the search.
+#[test]
+fn responses_search_results_keep_the_system_prompt() {
+    let get_weather = |defer_loading| {
+        tool(
+            "get_weather",
+            "Weather",
+            json!({"type": "object"}),
+            defer_loading,
+        )
+    };
+    for declared in [true, false] {
+        let render = |searched| {
+            let (declared_tools, loaded) = if declared {
+                (vec![get_weather(true)], vec![])
+            } else {
+                (vec![], vec![get_weather(false)])
+            };
+            let request =
+                tool_search_result_request(declared_tools, loaded, &["get_weather"], searched);
+            render_with_tool_search(&DeepSeekV4ChatRenderer::default(), &request)
+                .unwrap()
+                .prompt
+                .into_text()
+                .unwrap()
+        };
+        let before = render(false);
+        let after = render(true);
+
+        let system = |prompt: &str| prompt.split_once("<｜User｜>").unwrap().0.to_string();
+        assert_eq!(system(&after), system(&before), "declared={declared}");
+        assert_eq!(
+            system(&after).contains("get_weather"),
+            declared,
+            "declared={declared}: {after}"
+        );
+        let result = if declared {
+            "<tool_result>get_weather</tool_result>"
+        } else {
+            r#"<tool_result>SCHEMA LINES OF ["get_weather"]</tool_result>"#
+        };
+        assert!(after.contains(result), "declared={declared}: {after}");
+    }
 }

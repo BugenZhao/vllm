@@ -588,6 +588,18 @@ pub struct ToolSearch {
     /// them, but the prompt does not list them: the search results carry
     /// their schemas, so a search never changes the start of the prompt.
     pub loaded_tools: Vec<ChatTool>,
+    /// The search results in the history, in message order, for renderers
+    /// that render them as tool references instead of schema lines.
+    pub results: Vec<ToolSearchResult>,
+}
+
+/// One search result in the history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSearchResult {
+    /// The index of its tool response in the request's messages.
+    pub message_index: usize,
+    /// The tools the search loaded, by the names the model calls them.
+    pub tool_names: Vec<String>,
 }
 
 impl ResolvedToolContext {
@@ -727,12 +739,15 @@ impl ResolvedToolContext {
 
     /// Drop request-level tools when `tool_choice` is `none`, so they are not
     /// rendered into the prompt. Message-scoped tools stay, as they are part of
-    /// the chat history.
+    /// the chat history. Tool search results stay schema lines, as Python
+    /// writes them when the template gets no tools: references would need the
+    /// tool list this drops.
     pub(crate) fn exclude_initial_tools_if_none(&mut self) {
         if matches!(self.tool_choice, ChatToolChoice::None) {
             // `new` places request-level tools first in `effective_tools`.
             self.effective_tools.drain(..self.initial_tools.len());
             self.initial_tools.clear();
+            self.tool_search.results.clear();
         }
     }
 }
@@ -1153,6 +1168,7 @@ mod tests {
                 ToolSearch {
                     function_declared: false,
                     loaded_tools: vec![chat_tool("loaded")],
+                    results: vec![],
                 },
                 tool_choice,
                 true,
@@ -1175,6 +1191,7 @@ mod tests {
                 ToolSearch {
                     function_declared: false,
                     loaded_tools: vec![chat_tool("loaded")],
+                    results: vec![],
                 },
                 None,
                 true,

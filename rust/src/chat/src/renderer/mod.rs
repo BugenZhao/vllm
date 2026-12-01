@@ -10,6 +10,7 @@ use vllm_text::Prompt;
 
 use crate::error::Result;
 use crate::request::ChatRequest;
+use crate::tool_search::ToolReferenceSupport;
 
 mod deepseek;
 pub mod deepseek_v32;
@@ -93,6 +94,29 @@ pub trait ChatRenderer: Send + Sync {
     /// fill-in-the-middle prompt text, or `None` if the model has none.
     fn render_completion_suffix(&self, _prompt: &str, _suffix: &str) -> Option<String> {
         None
+    }
+
+    /// How [`render`](Self::render) renders tool references, which decides
+    /// whether a tool search result in `request` reaches it as references or
+    /// as schema lines; see [`render_request`].
+    fn tool_reference_support(&self, _request: &ChatRequest) -> ToolReferenceSupport {
+        ToolReferenceSupport::None
+    }
+}
+
+/// Render `request` with `renderer`, with the tool search results the
+/// renderer supports written as tool references.
+pub(crate) fn render_request(
+    renderer: &dyn ChatRenderer,
+    request: &ChatRequest,
+) -> Result<RenderedPrompt> {
+    if request.tool_context.tool_search.results.is_empty() {
+        return renderer.render(request);
+    }
+    let support = renderer.tool_reference_support(request);
+    match request.with_tool_search_results_as_references(support) {
+        Some(request) => renderer.render(&request),
+        None => renderer.render(request),
     }
 }
 

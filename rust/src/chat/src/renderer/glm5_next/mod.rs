@@ -13,6 +13,7 @@ use vllm_text::tokenizer::DynTokenizer;
 use super::{ChatRenderer, RenderedPrompt};
 use crate::error::Result;
 use crate::request::ChatRequest;
+use crate::tool_search::ToolReferenceSupport;
 
 #[derive(Clone, Default)]
 pub struct Glm5NextChatRenderer {
@@ -67,6 +68,12 @@ impl ChatRenderer for Glm5NextChatRenderer {
             media_order: Some(media_order),
             effective_template_kwargs: kwargs,
         })
+    }
+
+    /// As GLM-5.3's template: a tool result of references lists each
+    /// referenced tool, and deferred tools stay out of the system prompt.
+    fn tool_reference_support(&self, _request: &ChatRequest) -> ToolReferenceSupport {
+        ToolReferenceSupport::Native
     }
 }
 

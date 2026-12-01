@@ -20,7 +20,7 @@ use uuid::Uuid;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
-    ToolSearch,
+    ToolSearch, ToolSearchResult,
 };
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
@@ -154,6 +154,7 @@ pub(crate) fn prepare_responses_request(
         messages,
         continue_final,
         loaded_tools,
+        tool_search_results,
     } = convert_input(&instructions, input)?;
     let generation_prompt_mode = if continue_final {
         GenerationPromptMode::ContinueFinalAssistant
@@ -175,6 +176,7 @@ pub(crate) fn prepare_responses_request(
         ToolSearch {
             function_declared: tool_names.is_tool_search(TOOL_SEARCH_NAME),
             loaded_tools: loaded_chat_tools,
+            results: tool_search_results,
         },
         requested_tool_choice,
         parallel_tool_calls.unwrap_or(true),
@@ -418,6 +420,8 @@ struct ConvertedInput {
     continue_final: bool,
     /// Tools loaded by `tool_search_output` items, in input order.
     loaded_tools: Vec<ResponsesTool>,
+    /// The `tool_search_output` items as search results, in input order.
+    tool_search_results: Vec<ToolSearchResult>,
 }
 
 /// Convert the request input into chat messages.
@@ -439,6 +443,7 @@ fn convert_input(
                 messages,
                 continue_final: false,
                 loaded_tools: Vec::new(),
+                tool_search_results: Vec::new(),
             });
         }
         ResponsesInput::Items(items) => items,
@@ -448,6 +453,7 @@ fn convert_input(
 
     let mut assistant = AssistantTurn::default();
     let mut loaded_tools = Vec::new();
+    let mut tool_search_results = Vec::new();
     let mut tool_search_ids = ToolSearchCallIds::new(&items);
     for item in items {
         match item {
@@ -501,9 +507,15 @@ fn convert_input(
                 assistant.flush(&mut messages);
                 // Like Python, the result carries the schemas of the tools it
                 // loaded, which the prompt's tool list leaves out.
-                let content = schema_lines(&loaded_functions(&output.tools)?);
+                let tools = loaded_functions(&output.tools)?;
+                // Renderers that render tool references get the result as
+                // references to these tools instead.
+                tool_search_results.push(ToolSearchResult {
+                    message_index: messages.len(),
+                    tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
+                });
                 let call_id = tool_search_ids.output(output.call_id, output.id);
-                messages.push(ChatMessage::tool_response(content, call_id));
+                messages.push(ChatMessage::tool_response(schema_lines(&tools), call_id));
                 loaded_tools.extend(output.tools);
             }
             ResponseInputItem::Reasoning(reasoning) => {
@@ -545,6 +557,7 @@ fn convert_input(
         messages,
         continue_final,
         loaded_tools,
+        tool_search_results,
     })
 }
 

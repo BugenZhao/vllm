@@ -37,6 +37,7 @@ pub use parser::tool::{ToolParser, ToolParserError, ToolParserFactory};
 pub use parser::{ParserSelection, ToolStrictLevel, validate_parser_overrides};
 pub use reasoning::EffortValue;
 pub use renderer::hf::ChatTemplateContentFormatOption;
+use renderer::render_request;
 pub use renderer::{
     ChatRenderer, DeepSeekV4ChatRenderer, DeepSeekV32ChatRenderer, DeepSeekV41ChatRenderer,
     DynChatRenderer, HarmonyChatRenderer, InklingChatRenderer, KimiK3ChatRenderer, KimiK3Variant,
@@ -45,9 +46,10 @@ pub use renderer::{
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatMessage, ChatOptions, ChatRequest,
     ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext, SamplingParams,
-    ToolSearch,
+    ToolSearch, ToolSearchResult,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
+pub use tool_search::ToolReferenceSupport;
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 pub use vllm_llm::FinishReason;
 pub use vllm_text::GenerationConfigMode;
@@ -62,6 +64,7 @@ mod reasoning;
 mod renderer;
 mod request;
 mod stream;
+mod tool_search;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -228,7 +231,7 @@ impl ChatRequestProcessor {
             return Err(Error::UnsupportedRequestChatTemplate);
         }
         let (mut rendered, request) = tokio::task::spawn_blocking(move || {
-            renderer.render(&request).map(|rendered| (rendered, request))
+            render_request(renderer.as_ref(), &request).map(|rendered| (rendered, request))
         })
         .await
         .map_err(|e| Error::ChatTemplate(format!("render task join error: {e}")))??;
@@ -271,7 +274,7 @@ impl ChatRequestProcessor {
     /// Render one request's chat template, without media, tokenization or
     /// validation. Rendering blocks, so call it off the async workers.
     pub fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
-        self.backend.chat_renderer().render(request)
+        render_request(self.backend.chat_renderer().as_ref(), request)
     }
 
     /// Prepare one chat request for tokenization without constructing an output processor.

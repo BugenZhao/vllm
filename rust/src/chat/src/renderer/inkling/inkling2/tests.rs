@@ -245,6 +245,7 @@ fn named_choice_of_a_loaded_tool_renders_like_a_listed_one() {
         ToolSearch {
             function_declared: false,
             loaded_tools: vec![weather_tool()],
+            results: vec![],
         },
         Some(choice),
         false,
