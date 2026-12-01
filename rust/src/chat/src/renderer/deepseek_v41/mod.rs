@@ -12,6 +12,7 @@ use super::{ChatRenderer, RenderedPrompt};
 use crate::Result;
 use crate::reasoning::ReasoningControl;
 use crate::request::ChatRequest;
+use crate::tool_search::ToolReferenceSupport;
 
 /// Dedicated DeepSeek V4.1 renderer.
 #[derive(Debug, Clone, Default)]
@@ -55,6 +56,12 @@ impl ChatRenderer for DeepSeekV41ChatRenderer {
             media_order: Some(media_order),
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
+    }
+
+    /// As deepseek-recipe: deferred tools stay out of the system prompt, and
+    /// the tools a result references follow it in an Updated Tool Schemas turn.
+    fn tool_reference_support(&self, _request: &ChatRequest) -> ToolReferenceSupport {
+        ToolReferenceSupport::Native
     }
 
     fn render_completion_suffix(&self, prompt: &str, suffix: &str) -> Option<String> {

@@ -15,8 +15,10 @@ use super::DeepSeekV41ChatRenderer;
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
+use crate::renderer::render_request;
 use crate::renderer::test_utils::{
     FixtureRequestOptions, fixture_chat_request, tool, tool_search_request,
+    tool_search_result_request,
 };
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode,
@@ -678,4 +680,38 @@ fn joins_assistant_text_parts_with_reference_separator() {
 
         answer two<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>"#]]
     .assert_eq(&render(&request));
+}
+
+/// A Responses tool search result on V4.1 follows deepseek-recipe: the result
+/// names the loaded tool, an Updated Tool Schemas turn after it carries the
+/// schema, and the system prompt is the same before and after the search.
+#[test]
+fn responses_search_results_load_tools_after_a_stable_system_prompt() {
+    let get_weather = tool("get_weather", "Weather", json!({"type": "object"}), false);
+    let render = |searched| {
+        let request = tool_search_result_request(
+            vec![],
+            vec![get_weather.clone()],
+            &["get_weather"],
+            searched,
+        );
+        render_request(&DeepSeekV41ChatRenderer::default(), &request)
+            .unwrap()
+            .prompt
+            .into_text()
+            .unwrap()
+    };
+    let before = render(false);
+    let after = render(true);
+
+    let system = |prompt: &str| prompt.split_once("<｜User｜>").unwrap().0.to_string();
+    assert_eq!(system(&after), system(&before));
+    assert!(!system(&after).contains("get_weather"), "{after}");
+    assert!(after.contains("get_weather</tool_result>"), "{after}");
+    assert!(
+        after.contains(
+            "### Updated Tool Schemas\n\n{\"name\": \"get_weather\", \"description\": \"Weather\""
+        ),
+        "{after}"
+    );
 }

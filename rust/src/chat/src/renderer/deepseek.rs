@@ -9,7 +9,7 @@
 mod writer;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -130,9 +130,16 @@ pub(super) fn render_request_with_media_order(
     let drop_historical_developers = thinking_mode == ThinkingMode::Thinking && drop_thinking;
     if dialect == DsDialect::V41 {
         // As deepseek-recipe: V4.1 lists deferred tools only once a tool
-        // search result references them, so at least one tool, request-level
-        // or message-scoped, must be listed.
-        if !request.tools().is_empty() && request.tools().iter().all(is_deferred) {
+        // search result references them, so at least one declared tool,
+        // request-level or message-scoped, must be listed to search with.
+        // Tools that tool search loaded were found already.
+        let loaded = (request.tool_context.tool_search.loaded_tools.iter())
+            .map(|tool| tool.name.as_str())
+            .collect::<HashSet<_>>();
+        let mut declared = (request.tools().iter())
+            .filter(|tool| !loaded.contains(tool.name.as_str()))
+            .peekable();
+        if declared.peek().is_some() && declared.all(is_deferred) {
             return Err(Error::AllToolsDeferred);
         }
     }

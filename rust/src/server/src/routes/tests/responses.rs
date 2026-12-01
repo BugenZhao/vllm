@@ -1704,15 +1704,15 @@ async fn responses_engine_prompt(
     prompt_rx.recv().expect("engine request")
 }
 
-/// End to end through a real renderer (GLM-5): a search result reaches the
-/// prompt as the loaded tools' schema lines, byte for byte as Python writes
-/// them, and the system prompt is the same before and after the search, so
-/// the prompt prefix stays cacheable. With
+/// End to end through a renderer that renders tool references natively
+/// (GLM-5): the search result is references, which GLM-5 expands in the tool
+/// response as its checkpoint template does, and the system prompt is the same
+/// before and after the search, since the loaded tool is deferred. With
 /// `--exclude-tools-when-tool-choice-none`, the system prompt lists no tools,
-/// and the search result still carries the schemas.
+/// and the result stays schema lines, as in Python.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn responses_glm_prompt_carries_loaded_tools_in_the_search_result() {
+async fn responses_glm_prompt_expands_loaded_tools_in_the_search_result() {
     // The loaded tool may also be a deferred request tool, which keeps its
     // declaration.
     let declared_github = json!({
@@ -1760,10 +1760,12 @@ async fn responses_glm_prompt_carries_loaded_tools_in_the_search_result() {
             "exclude={exclude}: {after}"
         );
         assert!(!system(&after).contains("get_pr_diff"), "{after}");
-        assert!(
-            after.contains(&format!("<tool_response>{schema_line}</tool_response>")),
-            "exclude={exclude}: {after}"
-        );
+        let result = if exclude {
+            format!("<tool_response>{schema_line}</tool_response>")
+        } else {
+            "<tool_response><tools>\n{\"name\": \"mcp__github__get_pr_diff\"".to_string()
+        };
+        assert!(after.contains(&result), "exclude={exclude}: {after}");
     }
 }
 
