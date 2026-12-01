@@ -243,7 +243,7 @@ impl ResponsesToolNames {
     pub(super) fn resolve_choice(
         &self,
         name: String,
-        shown: &[ChatTool],
+        shown: &[&ChatTool],
     ) -> Result<String, ApiError> {
         if shown.iter().any(|tool| tool.name == name) {
             return Ok(name);
@@ -493,8 +493,8 @@ mod tests {
             namespace("docs", &["search"]),
         ]));
         let converted = ResponsesToolNames::convert(&tools, &[]).unwrap();
-        let resolve =
-            |name: &str| converted.names.resolve_choice(name.to_string(), &converted.request_tools);
+        let shown = converted.request_tools.iter().collect_vec();
+        let resolve = |name: &str| converted.names.resolve_choice(name.to_string(), &shown);
 
         assert_eq!(resolve("lookup").unwrap(), "lookup");
         assert_eq!(resolve("crm__lookup").unwrap(), "crm__lookup");

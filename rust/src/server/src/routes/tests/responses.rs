@@ -1679,18 +1679,22 @@ async fn responses_tools_loaded_by_tool_search_are_callable_by_namespace() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_glm_prompt_lists_loaded_tools_where_the_search_result_is() {
-    // The loaded tool may also be a deferred request tool; its definition must
-    // survive the exclusion too, since the result references it.
-    let declared_github = json!({
-        "type": "namespace",
-        "name": "mcp__github",
-        "description": "GitHub.",
-        "tools": [{"type": "function", "name": "get_pr_diff", "defer_loading": true}]
-    });
+    // The loaded tool may also be a request tool; its definition must survive
+    // the exclusion too, since the result references it, but the exclusion
+    // still keeps it out of the system prompt even when it is not deferred.
+    let declared_github = |defer_loading: bool| {
+        json!({
+            "type": "namespace",
+            "name": "mcp__github",
+            "description": "GitHub.",
+            "tools": [{"type": "function", "name": "get_pr_diff", "defer_loading": defer_loading}]
+        })
+    };
     for (exclude, extra_tools) in [
         (false, vec![]),
         (true, vec![]),
-        (true, vec![declared_github]),
+        (true, vec![declared_github(true)]),
+        (true, vec![declared_github(false)]),
     ] {
         let mut tools = vec![client_tool_search_tool()];
         tools.extend(extra_tools);

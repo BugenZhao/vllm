@@ -700,20 +700,29 @@ impl ResolvedToolContext {
     /// rendered into the prompt. Message-scoped and loaded tools stay, as they
     /// are part of the chat history, and so do request-level tools a tool
     /// reference in `messages` names, which rendering the reference needs.
+    /// Those are deferred, so renderers that support deferral show them only
+    /// where they are referenced.
     pub(crate) fn exclude_initial_tools_if_none(&mut self, messages: &[ChatMessage]) {
         if !matches!(self.tool_choice, ChatToolChoice::None) {
             return;
         }
         let referenced =
             messages.iter().flat_map(ChatMessage::tool_references).collect::<HashSet<_>>();
+        let keep_referenced = |tool: &mut ChatTool| {
+            let keep = referenced.contains(tool.name.as_str());
+            if keep {
+                tool.defer_loading = Some(true);
+            }
+            keep
+        };
         // `new` places request-level tools first in `effective_tools`.
         let mut index = 0;
         let initial_count = self.initial_tools.len();
-        self.effective_tools.retain(|tool| {
+        self.effective_tools.retain_mut(|tool| {
             index += 1;
-            index > initial_count || referenced.contains(tool.name.as_str())
+            index > initial_count || keep_referenced(tool)
         });
-        self.initial_tools.retain(|tool| referenced.contains(tool.name.as_str()));
+        self.initial_tools.retain_mut(keep_referenced);
     }
 }
 
@@ -1129,22 +1138,39 @@ mod tests {
         let mut context = ResolvedToolContext::new_with_loaded_tools(
             &messages,
             vec![chat_tool("request"), chat_tool("referenced")],
-            vec![chat_tool("loaded")],
+            // Loaded tools are deferred, as the Responses converter makes them.
+            vec![ChatTool {
+                defer_loading: Some(true),
+                ..chat_tool("loaded")
+            }],
             Some(ChatToolChoice::None),
             true,
         )
         .unwrap();
         context.exclude_initial_tools_if_none(&messages);
 
-        // A referenced request-level tool stays: its reference needs it.
-        let names =
-            |tools: &[ChatTool]| tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&context.initial_tools), ["referenced"]);
+        // A referenced request-level tool stays, deferred: its reference needs
+        // it, but nothing else shows it.
+        let names = |tools: &[ChatTool]| {
+            tools
+                .iter()
+                .map(|tool| (tool.name.clone(), tool.defer_loading))
+                .collect::<Vec<_>>()
+        };
+        let referenced = || ("referenced".to_string(), Some(true));
+        assert_eq!(names(&context.initial_tools), [referenced()]);
         assert_eq!(
             names(&context.effective_tools),
-            ["referenced", "scoped", "loaded"]
+            [
+                referenced(),
+                ("scoped".to_string(), None),
+                ("loaded".to_string(), Some(true))
+            ]
         );
-        assert_eq!(names(&context.loaded_tools), ["loaded"]);
+        assert_eq!(
+            names(&context.loaded_tools),
+            [("loaded".to_string(), Some(true))]
+        );
     }
 
     #[test]

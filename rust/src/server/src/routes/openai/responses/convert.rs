@@ -165,7 +165,7 @@ pub(crate) fn prepare_responses_request(
         names: tool_names,
     } = ResponsesToolNames::convert(&tools, &loaded_tools)?;
     // A named choice may select a loaded tool too.
-    let shown_tools = request_tools.iter().chain(&loaded_chat_tools).cloned().collect_vec();
+    let shown_tools = request_tools.iter().chain(&loaded_chat_tools).collect_vec();
     let requested_tool_choice = normalize_tool_choice(tool_choice, &shown_tools, &tool_names)?;
     let tool_context = ResolvedToolContext::new_with_loaded_tools(
         &messages,
@@ -336,7 +336,7 @@ fn response_prompt_truncation(
 /// [`ResponsesToolNames::resolve_choice`]).
 fn normalize_tool_choice(
     tool_choice: Option<ResponseToolChoice>,
-    shown_tools: &[ChatTool],
+    shown_tools: &[&ChatTool],
     tool_names: &ResponsesToolNames,
 ) -> Result<Option<ChatToolChoice>, ApiError> {
     let Some(tool_choice) = tool_choice else {
