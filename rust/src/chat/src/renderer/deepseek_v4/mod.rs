@@ -10,6 +10,7 @@ use super::{ChatRenderer, RenderedPrompt};
 use crate::Result;
 use crate::reasoning::ReasoningControl;
 use crate::request::ChatRequest;
+use crate::tool_search::ToolReferenceSupport;
 
 /// Dedicated DeepSeek V4 renderer.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +39,14 @@ impl ChatRenderer for DeepSeekV4ChatRenderer {
             media_order: None,
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
+    }
+
+    /// V4 writes a referenced tool's name and lists every declared tool up
+    /// front, having no later turn to list one: a result becomes references
+    /// only when it loaded declared tools, so a search never changes the
+    /// system prompt.
+    fn tool_reference_support(&self, _request: &ChatRequest) -> ToolReferenceSupport {
+        ToolReferenceSupport::Declared
     }
 
     fn render_completion_suffix(&self, prompt: &str, suffix: &str) -> Option<String> {
