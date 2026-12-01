@@ -304,7 +304,7 @@ fn inkling2_declared_tools(request: &ChatRequest) -> Vec<&ChatTool> {
             .filter_map(ChatMessage::declared_tools)
             .flatten()
             .collect(),
-        ChatToolChoice::Function { name } => request.tool(name).into_iter().collect(),
+        ChatToolChoice::Function { name } => request.callable_tool(name).into_iter().collect(),
         ChatToolChoice::Auto | ChatToolChoice::Required | ChatToolChoice::AllowedTools { .. } => {
             request.tools().iter().collect()
         }

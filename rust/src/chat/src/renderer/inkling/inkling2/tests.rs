@@ -14,7 +14,7 @@ use super::tml_float;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::request::{
     AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
-    GenerationPromptMode, ResolvedToolContext,
+    GenerationPromptMode, ResolvedToolContext, ToolSearch,
 };
 use crate::{ChatOptions, ChatRenderer, EffortValue};
 
@@ -223,6 +223,34 @@ fn sorts_only_top_level_argument_names() {
         "{\"name\":\"get_weather\",\"args\":{\"alpha\":[{\"y\":2,\"b\":3}],\
          \"filters\":{\"status\":\"open\",\"assignee\":\"me\"},\"zeta\":1}}"
     ));
+}
+
+/// A named choice of a tool that tool search loaded, which the prompt does
+/// not list, declares it and asks for it, as for a listed tool.
+#[test]
+fn named_choice_of_a_loaded_tool_renders_like_a_listed_one() {
+    let choice = ChatToolChoice::Function {
+        name: "get_weather".to_string(),
+    };
+    let listed = with_tool_choice(
+        request(vec![ChatMessage::user("q")]),
+        vec![weather_tool()],
+        choice.clone(),
+        false,
+    );
+    let mut loaded = request(vec![ChatMessage::user("q")]);
+    loaded.tool_context = ResolvedToolContext::new_with_tool_search(
+        &loaded.messages,
+        vec![],
+        ToolSearch {
+            loaded_tools: vec![weather_tool()],
+        },
+        Some(choice),
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(render(&loaded), render(&listed));
 }
 
 #[test]

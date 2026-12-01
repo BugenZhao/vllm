@@ -75,7 +75,7 @@ impl DefaultChatOutputProcessor {
             parser,
             max_tool_calls: request.max_tool_calls(),
             grammar_inputs: Some(GrammarInputs {
-                tools: request.tools().to_vec(),
+                tools: request.callable_tools().into_owned(),
                 tool_choice: request.tool_choice().into(),
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
@@ -158,7 +158,7 @@ mod tests {
     use crate::parser::unified::{HfTemplateError, ResponseTemplate};
     use crate::parser::{ParserSelection, ToolStrictLevel};
     use crate::request::{
-        AllowedToolsMode, ChatRequest, ChatTool, ChatToolChoice, ResolvedToolContext,
+        AllowedToolsMode, ChatRequest, ChatTool, ChatToolChoice, ResolvedToolContext, ToolSearch,
     };
 
     /// Resolve the selections for `model_id` and build one request's processor.
@@ -242,6 +242,136 @@ mod tests {
         .unwrap();
         processor.initialize(&[]).unwrap();
         processor.build_output_grammar().unwrap()
+    }
+
+    /// Tools that tool search loaded are not listed in the prompt, but the
+    /// output grammar (and the tool parser it pairs with) knows them like
+    /// listed ones.
+    #[test]
+    fn tools_loaded_by_tool_search_reach_the_output_grammar() {
+        let tool = ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+            strict: None,
+            defer_loading: None,
+        };
+        let build = |tool_context| {
+            let mut request = ChatRequest {
+                tool_context,
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                tokenizer(),
+                &ParserSelection::Explicit("qwen3_coder".to_string()),
+                &ParserSelection::None,
+                Some(ToolStrictLevel::Parameter),
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            processor.build_output_grammar().unwrap()
+        };
+
+        let listed = build(
+            ResolvedToolContext::new(
+                &[],
+                vec![tool.clone()],
+                Some(ChatToolChoice::Required),
+                true,
+            )
+            .unwrap(),
+        );
+        let loaded = build(
+            ResolvedToolContext::new_with_tool_search(
+                &[],
+                vec![],
+                ToolSearch {
+                    loaded_tools: vec![tool],
+                },
+                Some(ChatToolChoice::Required),
+                true,
+            )
+            .unwrap(),
+        );
+        assert!(listed.is_some());
+        assert_eq!(loaded, listed);
+    }
+
+    /// Tools that tool search loaded are not listed in the prompt, but the
+    /// tool parser knows their schemas like listed ones.
+    #[tokio::test]
+    async fn tools_loaded_by_tool_search_reach_the_tool_parser() {
+        let tool = ChatTool {
+            name: "lookup".to_string(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "n": { "type": "integer" } }
+            }),
+            strict: None,
+            defer_loading: None,
+        };
+        let text = "<tool_call>\n<function=lookup>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call>";
+        let run = async |tool_context| {
+            let mut request = ChatRequest {
+                tool_context,
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                tokenizer(),
+                &ParserSelection::Explicit("qwen3_coder".to_string()),
+                &ParserSelection::None,
+                None,
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+                decoded: DecodedText::unattributed(text),
+                sampled: SampledDelta::default(),
+                finished: Some(Box::new(Finished {
+                    usage: vllm_llm::TokenUsage::default(),
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    spec_decode_metrics: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                    timestamps: Default::default(),
+                })),
+            })]);
+            let events =
+                Box::new(processor).process(decoded.boxed()).unwrap().collect::<Vec<_>>().await;
+            let Some(Ok(ChatEvent::Done { message, .. })) = events.last() else {
+                panic!("expected done");
+            };
+            (message.tool_calls())
+                .map(|call| (call.name.clone(), call.arguments.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let loaded = run(ResolvedToolContext::new_with_tool_search(
+            &[],
+            vec![],
+            ToolSearch {
+                loaded_tools: vec![tool.clone()],
+            },
+            None,
+            true,
+        )
+        .unwrap())
+        .await;
+        // The schema types the argument as a number.
+        assert_eq!(loaded, [("lookup".to_string(), r#"{"n": 1}"#.to_string())]);
+        let listed = run(ResolvedToolContext::new(&[], vec![tool], None, true).unwrap()).await;
+        assert_eq!(loaded, listed);
     }
 
     #[test]

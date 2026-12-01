@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use llm_multimodal::ImageDetail;
@@ -571,6 +572,20 @@ pub struct ResolvedToolContext {
     pub tool_choice: ChatToolChoice,
     /// Whether more than one parsed tool call may be surfaced northbound.
     pub parallel_tool_calls: bool,
+    /// Client-executed tool search state.
+    #[serde(default)]
+    pub tool_search: ToolSearch,
+}
+
+/// The client-executed tool search of one request (the Responses
+/// `tool_search` tool).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolSearch {
+    /// Tools that search results in the history loaded and no other tool
+    /// declares. They can be called, so the output parser and grammar know
+    /// them, but the prompt does not list them: the search results carry
+    /// their schemas, so a search never changes the start of the prompt.
+    pub loaded_tools: Vec<ChatTool>,
 }
 
 impl ResolvedToolContext {
@@ -578,6 +593,24 @@ impl ResolvedToolContext {
     pub fn new(
         messages: &[ChatMessage],
         initial_tools: Vec<ChatTool>,
+        requested_tool_choice: Option<ChatToolChoice>,
+        parallel_tool_calls: bool,
+    ) -> Result<Self> {
+        Self::new_with_tool_search(
+            messages,
+            initial_tools,
+            ToolSearch::default(),
+            requested_tool_choice,
+            parallel_tool_calls,
+        )
+    }
+
+    /// Like [`Self::new`], with the request's client-executed tool search,
+    /// whose loaded tools can be chosen and called too.
+    pub fn new_with_tool_search(
+        messages: &[ChatMessage],
+        initial_tools: Vec<ChatTool>,
+        tool_search: ToolSearch,
         requested_tool_choice: Option<ChatToolChoice>,
         parallel_tool_calls: bool,
     ) -> Result<Self> {
@@ -613,16 +646,25 @@ impl ResolvedToolContext {
             });
         }
 
+        for tool in &tool_search.loaded_tools {
+            if !names.insert(tool.name.clone()) {
+                return Err(Error::DuplicateToolName {
+                    name: tool.name.clone(),
+                });
+            }
+        }
+        let no_tools = names.is_empty();
+
         // With no tool available, `auto` (also the default) has nothing to
         // call and means `none`, while `required` cannot be satisfied.
         let tool_choice = match requested_tool_choice {
-            None | Some(ChatToolChoice::Auto) if effective_tools.is_empty() => ChatToolChoice::None,
+            None | Some(ChatToolChoice::Auto) if no_tools => ChatToolChoice::None,
             None => ChatToolChoice::Auto,
             Some(tool_choice) => tool_choice,
         };
 
         match &tool_choice {
-            ChatToolChoice::Required if effective_tools.is_empty() => {
+            ChatToolChoice::Required if no_tools => {
                 return Err(Error::ToolChoiceRequiresTools);
             }
             ChatToolChoice::Function { name } if !names.contains(name) => {
@@ -650,7 +692,19 @@ impl ResolvedToolContext {
             effective_tools,
             tool_choice,
             parallel_tool_calls,
+            tool_search,
         })
+    }
+
+    /// Return every tool the model may call: the effective tools, then the
+    /// tools that tool search loaded, which the prompt does not list.
+    pub fn callable_tools(&self) -> Cow<'_, [ChatTool]> {
+        let loaded = &self.tool_search.loaded_tools;
+        if loaded.is_empty() {
+            Cow::Borrowed(&self.effective_tools)
+        } else {
+            Cow::Owned([&self.effective_tools[..], loaded].concat())
+        }
     }
 
     /// Return whether tool output parsing is active for this request.
@@ -665,7 +719,8 @@ impl ResolvedToolContext {
                 true
             }
         };
-        allows_calls && !self.effective_tools.is_empty()
+        allows_calls
+            && !(self.effective_tools.is_empty() && self.tool_search.loaded_tools.is_empty())
     }
 
     /// Drop request-level tools when `tool_choice` is `none`, so they are not
@@ -687,6 +742,7 @@ impl Default for ResolvedToolContext {
             effective_tools: Vec::new(),
             tool_choice: ChatToolChoice::None,
             parallel_tool_calls: true,
+            tool_search: ToolSearch::default(),
         }
     }
 }
@@ -803,14 +859,28 @@ impl ChatRequest {
         self.messages.iter().any(ChatMessage::has_multimodal)
     }
 
-    /// Return every tool available for this generation.
+    /// Return every tool the prompt lists for this generation.
     pub fn tools(&self) -> &[ChatTool] {
         &self.tool_context.effective_tools
+    }
+
+    /// Return every tool the model may call; see
+    /// [`ResolvedToolContext::callable_tools`].
+    pub fn callable_tools(&self) -> Cow<'_, [ChatTool]> {
+        self.tool_context.callable_tools()
     }
 
     /// Return the available tool with this name, as a tool reference names it.
     pub fn tool(&self, name: &str) -> Option<&ChatTool> {
         self.tools().iter().find(|tool| tool.name == name)
+    }
+
+    /// Return the tool the model may call by this name, as a named
+    /// `tool_choice` names it; see [`Self::callable_tools`].
+    pub fn callable_tool(&self, name: &str) -> Option<&ChatTool> {
+        (self.tools().iter())
+            .chain(&self.tool_context.tool_search.loaded_tools)
+            .find(|tool| tool.name == name)
     }
 
     /// Return request-level tools before message-scoped declarations.
@@ -887,7 +957,7 @@ mod tests {
 
     use super::{
         AllowedToolRef, AllowedToolsMode, ChatContent, ChatContentPart, ChatMessage, ChatRole,
-        ChatTool, ChatToolChoice, ResolvedToolContext,
+        ChatTool, ChatToolChoice, ResolvedToolContext, ToolSearch,
     };
     use crate::Error;
     use crate::event::AssistantContentBlock;
@@ -1068,6 +1138,45 @@ mod tests {
             vec!["first", "middle", "last"]
         );
         assert_eq!(context.tool_choice, ChatToolChoice::Required);
+    }
+
+    /// Tools that tool search loaded can be chosen and called, but are not
+    /// among the tools the prompt lists.
+    #[test]
+    fn tools_loaded_by_tool_search_are_callable_but_not_listed() {
+        let resolve = |tool_choice| {
+            ResolvedToolContext::new_with_tool_search(
+                &[],
+                vec![],
+                ToolSearch {
+                    loaded_tools: vec![chat_tool("loaded")],
+                },
+                tool_choice,
+                true,
+            )
+        };
+
+        let context = resolve(None).unwrap();
+        assert_eq!(context.tool_choice, ChatToolChoice::Auto);
+        assert!(context.parsing_enabled());
+        assert!(context.effective_tools.is_empty());
+        assert_eq!(context.callable_tools().as_ref(), [chat_tool("loaded")]);
+        let named = ChatToolChoice::Function {
+            name: "loaded".to_string(),
+        };
+        assert_eq!(resolve(Some(named.clone())).unwrap().tool_choice, named);
+        assert!(matches!(
+            ResolvedToolContext::new_with_tool_search(
+                &[],
+                vec![chat_tool("loaded")],
+                ToolSearch {
+                    loaded_tools: vec![chat_tool("loaded")],
+                },
+                None,
+                true,
+            ),
+            Err(Error::DuplicateToolName { .. })
+        ));
     }
 
     #[test]

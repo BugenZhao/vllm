@@ -215,7 +215,7 @@ impl ResolvedParsers {
         match &self.parsers {
             Parsers::Unified(name) => UnifiedParserFactory::global().create(
                 name,
-                request.tools(),
+                &request.callable_tools(),
                 self.tokenizer.clone(),
                 &self.response_template,
             ),
@@ -246,7 +246,7 @@ impl ResolvedParsers {
         tool_parsing: &ToolParsing,
         tool_context: &ResolvedToolContext,
     ) -> Result<Option<Box<dyn ToolParser>>> {
-        let tools = &tool_context.effective_tools;
+        let tools = tool_context.callable_tools();
         if tools.is_empty() {
             return Ok(None);
         }
@@ -262,7 +262,7 @@ impl ResolvedParsers {
             }
         };
         ToolParserFactory::global()
-            .create(parser_name, tools, self.tokenizer.clone())
+            .create(parser_name, &tools, self.tokenizer.clone())
             .map(Some)
     }
 }
