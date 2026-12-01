@@ -121,6 +121,7 @@ async fn build_state(
     config: &ServerConfig,
     llm: LlmSource,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
+    shutting_down: CancellationToken,
 ) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
     // that the API always has at least one valid model ID. Use the same primary
@@ -215,7 +216,8 @@ async fn build_state(
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
-        .with_decisions(decisions);
+        .with_decisions(decisions)
+        .with_shutting_down(shutting_down);
     if let Some((engine_core, server_info)) = &engine_core {
         state = (state.with_engine_core_client())
             .with_server_info(server_info.clone())
@@ -400,10 +402,16 @@ async fn serve(
         .transpose()
         .context("invalid TLS configuration")?;
 
+    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
+    // token. Caller cancellation propagates into both protocols; if either
+    // protocol exits first, we cancel this child token so its sibling also
+    // begins a graceful drain.
+    let server_shutdown = shutdown.child_token();
+
     // Also check shutdown during the (potentially long) startup handshake and
     // static LoRA loading.
     let state = tokio::select! {
-        result = build_state(&config, llm, mm_processor_cache) => result?,
+        result = build_state(&config, llm, mm_processor_cache, server_shutdown.clone()) => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
     let model = state.primary_model_name().to_owned();
@@ -478,11 +486,6 @@ async fn serve(
     };
     let model = model.as_str();
 
-    // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
-    // token. Caller cancellation propagates into both protocols; if either
-    // protocol exits first, we cancel this child token so its sibling also
-    // begins a graceful drain.
-    let server_shutdown = shutdown.child_token();
     let force_shutdown = CancellationToken::new();
     let shutdown_deadline = Arc::new(OnceLock::new());
     let health_fut = monitor_llm_health(
