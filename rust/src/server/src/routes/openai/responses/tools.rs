@@ -159,7 +159,8 @@ impl ResponsesToolNames {
     /// request order, and the tools loaded by tool search (`loaded`, in input
     /// order) to deferred ones, together with the names to map calls back. A
     /// loaded tool whose name is already shown is skipped, keeping the first
-    /// definition and its identity, as Python merges repeated search results.
+    /// definition and its identity: earlier search results render from it, so
+    /// a later redefinition would change the prompt prefix.
     pub(super) fn convert(
         tools: &[ResponsesTool],
         loaded: &[ResponsesTool],
@@ -309,8 +310,9 @@ fn flatten(tool: &ResponsesTool) -> Vec<(ChatTool, Option<usize>)> {
 }
 
 /// The function a client-executed tool search is shown to the model as, like
-/// Python's `build_model_tools`. Server-executed tool search is rejected: this
-/// frontend executes no tools.
+/// Python's `tool_search_as_function_dict`: the tool's own description and
+/// parameters, or a default search by `query`. Server-executed tool search is
+/// rejected: this frontend executes no tools.
 fn tool_search_function(tool_search: &ToolSearchTool) -> Result<ChatTool, ApiError> {
     if tool_search.execution != Some(ToolSearchExecution::Client) {
         bail_invalid_request!(
@@ -318,13 +320,25 @@ fn tool_search_function(tool_search: &ToolSearchTool) -> Result<ChatTool, ApiErr
             "Only client-executed tool search is supported; set `execution` to \"client\"."
         );
     }
+    let description = tool_search.description.clone().unwrap_or_else(|| {
+        "Search for tools that are not loaded yet and load the matching ones.".to_string()
+    });
+    let parameters = tool_search.parameters.clone().unwrap_or_else(|| {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What to search the available tools for."
+                }
+            },
+            "required": ["query"]
+        })
+    });
     Ok(ChatTool {
         name: TOOL_SEARCH_NAME.to_string(),
-        description: tool_search.description.clone(),
-        parameters: tool_search
-            .parameters
-            .clone()
-            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+        description: Some(description),
+        parameters,
         strict: None,
         defer_loading: None,
     })
@@ -380,6 +394,54 @@ mod tests {
         assert_eq!(shown[1].description.as_deref(), Some("Get a contact."));
         assert_eq!(shown[1].parameters, json!({"type": "object"}));
         assert_eq!(shown[1].strict, Some(true));
+    }
+
+    /// Like Python's `tool_search_as_function_dict`: a client tool search is
+    /// the `tool_search` function, with its own description and parameters or
+    /// a default search by `query`.
+    #[test]
+    fn client_tool_search_is_shown_as_a_function() {
+        let shown = |tool| {
+            let tools = request_tools(json!([tool]));
+            let shown = ResponsesToolNames::convert(&tools, &[]).unwrap().request_tools;
+            let [tool] = <[ChatTool; 1]>::try_from(shown).expect("one tool");
+            tool
+        };
+
+        expect![[r#"
+            Tool {
+                name: "tool_search",
+                description: Some(
+                    "Search for tools that are not loaded yet and load the matching ones.",
+                ),
+                parameters: Object {
+                    "type": String("object"),
+                    "properties": Object {
+                        "query": Object {
+                            "type": String("string"),
+                            "description": String("What to search the available tools for."),
+                        },
+                    },
+                    "required": Array [
+                        String("query"),
+                    ],
+                },
+                strict: None,
+                defer_loading: None,
+            }
+        "#]]
+        .assert_debug_eq(&shown(
+            json!({"type": "tool_search", "execution": "client"}),
+        ));
+        let parameters = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+        let own = shown(json!({
+            "type": "tool_search",
+            "execution": "client",
+            "description": "Find tools",
+            "parameters": parameters,
+        }));
+        assert_eq!(own.description.as_deref(), Some("Find tools"));
+        assert_eq!(own.parameters, parameters);
     }
 
     #[test]

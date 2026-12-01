@@ -749,6 +749,63 @@ mod tests {
         }
     }
 
+    /// Like Python: only a call of the tool search function itself is a
+    /// `tool_search_call`; a namespace function named `tool_search` is called
+    /// by its flat name and stays a `function_call`.
+    #[test]
+    fn namespace_function_named_tool_search_stays_a_function_call() {
+        let tools = serde_json::from_value::<Vec<ResponsesTool>>(serde_json::json!([
+            {"type": "tool_search", "execution": "client"},
+            {"type": "namespace", "name": "catalog", "description": "Catalog",
+             "tools": [{"type": "function", "name": "tool_search"}]}
+        ]))
+        .unwrap();
+        let tool_names = ResponsesToolNames::convert(&tools, &[]).unwrap().names;
+        let mut streamer = OutputItemStreamer::new(false, tool_names);
+        for (index, name) in ["catalog__tool_search", "tool_search"].into_iter().enumerate() {
+            let id = format!("call_{index}");
+            streamer.on_event(&ChatEvent::ToolCallStart {
+                index,
+                id: id.clone(),
+                name: name.to_string(),
+            });
+            streamer.on_event(&ChatEvent::ToolCallEnd {
+                index,
+                call: AssistantToolCall {
+                    id,
+                    name: name.to_string(),
+                    arguments: "{}".to_string(),
+                },
+            });
+        }
+        streamer.on_stream_end(Some(&FinishReason::Stop(None)));
+
+        let items = serde_json::to_value(streamer.into_output_items()).unwrap();
+        let summary = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["type"].clone(),
+                    item["namespace"].clone(),
+                    item["name"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "function_call".into(),
+                    "catalog".into(),
+                    "tool_search".into()
+                ),
+                ("tool_search_call".into(), Value::Null, Value::Null),
+            ]
+        );
+    }
+
     #[test]
     fn empty_reasoning_block_is_not_an_output_item() {
         let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());

@@ -569,14 +569,17 @@ pub struct ResponseInputAdditionalTools {
 }
 
 /// One `tool_search_call` input item (a tool search the model requested).
+/// Every field but `arguments` is optional; see `ToolSearchCallIds` for how a
+/// missing `call_id` is filled.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseInputToolSearchCall {
-    pub call_id: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
     /// The search arguments, a JSON value (an object in the shapes clients
     /// send).
-    #[serde(default)]
     pub arguments: Value,
+    /// Not read: a server-executed search replays like a client-executed one.
     #[serde(default)]
     pub execution: Option<ToolSearchExecution>,
     #[serde(default)]
@@ -585,13 +588,16 @@ pub struct ResponseInputToolSearchCall {
     pub status: Option<ResponseItemStatus>,
 }
 
-/// One `tool_search_output` input item: the tools a client-executed search
-/// loaded.
+/// One `tool_search_output` input item: the tools a search loaded. Every
+/// field but `tools` is optional; see `ToolSearchCallIds` for how a missing
+/// `call_id` is filled.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseInputToolSearchOutput {
-    pub call_id: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
     pub tools: Vec<ResponsesTool>,
+    /// Not read: a server-executed search replays like a client-executed one.
     #[serde(default)]
     pub execution: Option<ToolSearchExecution>,
     #[serde(default)]

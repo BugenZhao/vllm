@@ -11,9 +11,12 @@
 //! single assistant chat message, and function-call output items become
 //! tool-response messages.
 
+use std::collections::{HashSet, VecDeque};
+
 use itertools::Itertools as _;
 use serde_json::Value;
 use tracing::warn;
+use uuid::Uuid;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
@@ -30,7 +33,7 @@ use super::types::{
     ResponseItemStatus, ResponseMessageContent, ResponseObject, ResponseTextConfig,
     ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject, ResponseTruncation,
     ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesResponse,
-    ResponsesTool, ServiceTier, ToolSearchExecution,
+    ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -440,6 +443,7 @@ fn convert_input(
 
     let mut assistant = AssistantTurn::default();
     let mut loaded_tools = Vec::new();
+    let mut tool_search_ids = ToolSearchCallIds::new(&items);
     for item in items {
         match item {
             ResponseInputItem::Message(message) => match message.role {
@@ -482,15 +486,13 @@ fn convert_input(
                 ));
             }
             ResponseInputItem::ToolSearchCall(call) => {
-                reject_server_tool_search(call.execution)?;
                 assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
-                    id: call.call_id,
+                    id: tool_search_ids.call(call.call_id, call.id),
                     name: TOOL_SEARCH_NAME.to_string(),
                     arguments: tool_search_arguments(call.arguments),
                 }));
             }
             ResponseInputItem::ToolSearchOutput(output) => {
-                reject_server_tool_search(output.execution)?;
                 assistant.flush(&mut messages);
                 // The result references the loaded tools by the names the
                 // model calls; the renderer lists their definitions.
@@ -515,7 +517,8 @@ fn convert_input(
                     })
                     .map(ChatContentPart::tool_reference)
                     .collect::<Vec<_>>();
-                messages.push(ChatMessage::tool_response(references, output.call_id));
+                let call_id = tool_search_ids.output(output.call_id, output.id);
+                messages.push(ChatMessage::tool_response(references, call_id));
                 loaded_tools.extend(output.tools);
             }
             ResponseInputItem::Reasoning(reasoning) => {
@@ -560,16 +563,50 @@ fn convert_input(
     })
 }
 
-/// Reject a tool search item executed by the server: this frontend executes
-/// no tools, so only client-executed tool search is supported.
-fn reject_server_tool_search(execution: Option<ToolSearchExecution>) -> Result<(), ApiError> {
-    if execution == Some(ToolSearchExecution::Server) {
-        bail_invalid_request!(
-            param = "input",
-            "Server-executed tool search is not supported; only client-executed tool search is."
-        );
+/// Fills the `call_id`s that `tool_search_call` and `tool_search_output`
+/// input items may omit, like Python's `_parse_tool_search_item`, so each call
+/// and the result answering it share an id.
+struct ToolSearchCallIds {
+    /// The `call_id`s that outputs give explicitly.
+    answered: HashSet<String>,
+    /// Calls that no output answers by `call_id` and no earlier output
+    /// without one answered yet, oldest first.
+    pending: VecDeque<String>,
+}
+
+impl ToolSearchCallIds {
+    fn new(items: &[ResponseInputItem]) -> Self {
+        let answered = items
+            .iter()
+            .filter_map(|item| match item {
+                ResponseInputItem::ToolSearchOutput(output) => output.call_id.clone(),
+                _ => None,
+            })
+            .filter(|call_id| !call_id.is_empty())
+            .collect();
+        Self {
+            answered,
+            pending: VecDeque::new(),
+        }
     }
-    Ok(())
+
+    /// The id of a call: its `call_id`, else its `id`, else a new one.
+    fn call(&mut self, call_id: Option<String>, id: Option<String>) -> String {
+        let call_id = call_id.or(id).unwrap_or_else(|| format!("tsc_{}", Uuid::new_v4().simple()));
+        if !self.answered.contains(&call_id) {
+            self.pending.push_back(call_id.clone());
+        }
+        call_id
+    }
+
+    /// The call an output answers: its `call_id`, else the oldest call not
+    /// answered yet, else (no such call) its own `id` or a new one.
+    fn output(&mut self, call_id: Option<String>, id: Option<String>) -> String {
+        call_id
+            .or_else(|| self.pending.pop_front())
+            .or(id)
+            .unwrap_or_else(|| format!("tso_{}", Uuid::new_v4().simple()))
+    }
 }
 
 /// The `tool_search` call arguments as the JSON text of a tool call, like
@@ -1266,59 +1303,228 @@ mod tests {
         }
     }
 
+    /// A tool search the server would execute is a 400, since this frontend
+    /// executes no tools. Server-executed items in the history only replay
+    /// what happened, so they lower like client-executed ones, as in Python.
     #[test]
-    fn server_tool_search_is_rejected() {
+    fn server_tool_search_is_rejected_but_its_history_replays() {
         let served = LoraModelResolution {
             model_names: ServedModelNames::new(vec!["test-model".to_string()]),
             lora_request: None,
         };
-        let call = json!({
-            "type": "tool_search_call", "call_id": "call_ts1", "execution": "server", "arguments": {}
-        });
-        let output = json!({
-            "type": "tool_search_output", "call_id": "call_ts1", "execution": "server", "tools": []
-        });
+        let prepare = |item: Option<Value>, tools: Value| {
+            let mut input = vec![json!({"role": "user", "content": "hi"})];
+            input.extend(item);
+            let request = serde_json::from_value(json!({"input": input, "tools": tools}))
+                .expect("deserialize request");
+            prepare_responses_request(request, &served, Default::default())
+        };
         let nested_search = json!({
             "type": "tool_search_output", "call_id": "call_ts1", "execution": "client",
             "tools": [{"type": "tool_search", "execution": "client"}]
         });
-        for (tools, item, expected) in [
+        for (item, tools, expected) in [
             (
-                json!([{"type": "tool_search"}]),
                 None,
+                json!([{"type": "tool_search"}]),
                 expect![
                     "Only client-executed tool search is supported; set `execution` to \"client\"."
                 ],
             ),
             (
-                json!([]),
-                Some(call),
-                expect![
-                    "Server-executed tool search is not supported; only client-executed tool search is."
-                ],
-            ),
-            (
-                json!([]),
-                Some(output),
-                expect![
-                    "Server-executed tool search is not supported; only client-executed tool search is."
-                ],
-            ),
-            (
-                json!([]),
                 Some(nested_search),
+                json!([]),
                 expect!["tool_search_output can load only function and namespace tools."],
             ),
         ] {
-            let mut input = vec![json!({"role": "user", "content": "hi"})];
-            input.extend(item);
-            let request = serde_json::from_value(json!({"input": input, "tools": tools}))
-                .expect("deserialize request");
-            let error =
-                prepare_responses_request(request, &served, Default::default()).unwrap_err();
+            let error = prepare(item, tools).unwrap_err();
             assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
             expected.assert_eq(&error.to_error_response().error.message);
         }
+
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "tool_search_call", "call_id": "call_ts1", "execution": "server",
+                 "arguments": {"query": "lookup"}},
+                {"type": "tool_search_output", "call_id": "call_ts1", "execution": "server",
+                 "tools": [{"type": "function", "name": "lookup"}]}
+            ]
+        }))
+        .expect("deserialize request");
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+        assert_eq!(
+            prepared.chat_request.messages[1..],
+            [
+                ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(
+                    AssistantToolCall {
+                        id: "call_ts1".to_string(),
+                        name: "tool_search".to_string(),
+                        arguments: r#"{"query":"lookup"}"#.to_string(),
+                    }
+                )]),
+                ChatMessage::tool_response(
+                    vec![ChatContentPart::tool_reference("lookup")],
+                    "call_ts1"
+                ),
+            ]
+        );
+    }
+
+    /// Like Python's `_parse_tool_search_item`: a call without `call_id` uses
+    /// its `id` (or a new one), and an output without `call_id` answers the
+    /// oldest call that no output answers by `call_id`.
+    #[test]
+    fn tool_search_outputs_without_call_ids_answer_calls_in_order() {
+        let call = |query: &str| json!({"type": "tool_search_call", "arguments": {"query": query}});
+        let output = |name: &str| json!({"type": "tool_search_output", "tools": [{"type": "function", "name": name}]});
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "tool_search_call", "call_id": "call_a", "arguments": {"query": "a"}},
+                call("b"),
+                {"type": "tool_search_call", "id": "tsc_c", "arguments": {"query": "c"}},
+                output("b"),
+                {"type": "tool_search_output", "call_id": "call_a",
+                 "tools": [{"type": "function", "name": "a"}]},
+                output("c"),
+            ],
+            "tools": [{"type": "tool_search", "execution": "client"}]
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let messages = &prepared.chat_request.messages;
+        let ChatMessage::Assistant { content } = &messages[1] else {
+            panic!("assistant turn: {messages:?}");
+        };
+        let call_ids = content
+            .iter()
+            .map(|block| match block {
+                AssistantContentBlock::ToolCall(call) => call.id.as_str(),
+                block => panic!("not a tool call: {block:?}"),
+            })
+            .collect::<Vec<_>>();
+        let [a, b, c] = call_ids[..] else {
+            panic!("three calls: {call_ids:?}");
+        };
+        assert_eq!((a, c), ("call_a", "tsc_c"));
+        assert!(b.starts_with("tsc_"), "{b}");
+        let answered = messages[2..]
+            .iter()
+            .map(|message| match message {
+                ChatMessage::ToolResponse { tool_call_id, .. } => tool_call_id.as_str(),
+                message => panic!("not a tool response: {message:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answered, [b, a, c]);
+    }
+
+    /// Like Python's `check_tool_search_tools`: one tool search tool, and no
+    /// function of the same name next to it. A namespace function named
+    /// `tool_search` is called by its flat name, so it does not conflict.
+    #[test]
+    fn tool_search_tool_conflicts_are_rejected() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let prepare = |tools: Value| {
+            let request = serde_json::from_value(json!({"input": "hi", "tools": tools}))
+                .expect("deserialize request");
+            prepare_responses_request(request, &served, Default::default())
+        };
+        let search = json!({"type": "tool_search", "execution": "client"});
+
+        for tools in [
+            json!([search, search]),
+            json!([search, {"type": "function", "name": "tool_search"}]),
+        ] {
+            let error = prepare(tools).unwrap_err();
+            assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
+            expect!["duplicate tool name `tool_search`"]
+                .assert_eq(&error.to_error_response().error.message);
+        }
+        prepare(json!([search, {
+            "type": "namespace", "name": "catalog", "description": "",
+            "tools": [{"type": "function", "name": "tool_search"}]
+        }]))
+        .expect("a namespace function named tool_search");
+    }
+
+    /// Like Python's `_undeclared_tools`: a loaded tool never replaces a shown
+    /// one, whether the request, an `additional_tools` item, the tool search
+    /// function, or an earlier loaded tool shows that name.
+    #[test]
+    fn loaded_tools_never_shadow_shown_names() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"type": "additional_tools", "role": "developer",
+                 "tools": [{"type": "function", "name": "open_issue"}]},
+                {"role": "user", "content": "hi"},
+                {"type": "tool_search_call", "call_id": "call_ts1", "arguments": {}},
+                {"type": "tool_search_output", "call_id": "call_ts1", "tools": [
+                    {"type": "function", "name": "tool_search", "description": "loaded"},
+                    {"type": "function", "name": "jira_search", "description": "loaded"},
+                    {"type": "function", "name": "open_issue", "description": "loaded"},
+                    {"type": "function", "name": "gh__open_pr", "description": "loaded first"},
+                    {"type": "namespace", "name": "gh", "description": "",
+                     "tools": [{"type": "function", "name": "open_pr", "description": "loaded"}]}
+                ]}
+            ],
+            "tools": [
+                {"type": "tool_search", "execution": "client"},
+                {"type": "function", "name": "jira_search", "description": "declared"}
+            ]
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tools = prepared
+            .chat_request
+            .tools()
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name.as_str(),
+                    tool.description.as_deref().unwrap_or_default(),
+                    tool.defer_loading,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tools,
+            [
+                (
+                    "tool_search",
+                    "Search for tools that are not loaded yet and load the matching ones.",
+                    None
+                ),
+                ("jira_search", "declared", None),
+                ("open_issue", "", None),
+                ("gh__open_pr", "loaded first", Some(true)),
+            ]
+        );
+        assert_eq!(
+            prepared.tool_names.decode("gh__open_pr"),
+            ToolIdentity {
+                namespace: None,
+                name: "gh__open_pr",
+            }
+        );
     }
 
     #[test]
