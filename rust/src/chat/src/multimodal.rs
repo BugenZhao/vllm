@@ -845,6 +845,8 @@ impl MultimodalModelInfo {
         }
     }
 
+    /// The rendered marker, placeholder and item count of each modality that
+    /// declares a marker and has media items in this request.
     fn rendered_markers<'a>(
         &'a self,
         media_parts: &'a [MediaContentPart],
@@ -874,8 +876,11 @@ impl MultimodalModelInfo {
         })
     }
 
-    /// Rewrite one template marker per media item before tokenization, where
-    /// the surrounding text cannot change whether the marker matches.
+    /// Rewrite the text a chat template writes for each media item to the
+    /// modality's placeholder token, for specs that declare one (Nemotron's
+    /// `<video>`). Such text cannot be matched as a multi-token marker: its
+    /// tokens depend on the text around it. Like Python, at most one
+    /// occurrence per item is rewritten.
     fn rewrite_rendered_markers(
         &self,
         mut prompt: String,
@@ -887,6 +892,10 @@ impl MultimodalModelInfo {
         prompt
     }
 
+    /// The token-ID counterpart of [`Self::rewrite_rendered_markers`], for
+    /// prompts a client tokenized itself: items without a placeholder token
+    /// take the marker's standalone tokens, or else, like Python, the first
+    /// occurrences in the decoded prompt, which is then re-encoded.
     fn rewrite_tokenized_markers(
         &self,
         token_ids: &mut Vec<u32>,
