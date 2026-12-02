@@ -1037,6 +1037,12 @@ async fn generate_without_output_text_skips_detokenization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn generate_accepts_rendered_video_markers_in_token_ids() {
+    // Video decoding shells out to `ffmpeg`, which the cargo CI hosts may lack.
+    let ffmpeg = std::process::Command::new("ffmpeg").arg("-version").output();
+    if !ffmpeg.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping: ffmpeg is unavailable");
+        return;
+    }
     let config_dir = tempfile::tempdir().unwrap();
     let config_path = config_dir.path().join("config.json");
     fs::write(
