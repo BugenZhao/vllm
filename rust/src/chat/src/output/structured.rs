@@ -84,7 +84,7 @@ impl StructuredEventState {
         token_count: Option<usize>,
     ) -> Result<Vec<ChatEvent>> {
         let mut events = Vec::new();
-        self.close_open_tool_call(&mut events);
+        self.close_open_tool_call(&mut events, false);
         self.push_text_delta(kind, delta, token_count, &mut events);
         Ok(events)
     }
@@ -104,8 +104,8 @@ impl StructuredEventState {
     /// Start one new tool call, closing any incompatible open block first.
     fn start_tool_call(&mut self, id: String, name: String) -> Result<Vec<ChatEvent>> {
         let mut events = Vec::new();
-        self.close_open_text_block(&mut events);
-        self.close_open_tool_call(&mut events);
+        self.close_open_text_block(&mut events, false);
+        self.close_open_tool_call(&mut events, false);
 
         let index = self.next_tool_call_index;
         self.next_tool_call_index += 1;
@@ -148,8 +148,8 @@ impl StructuredEventState {
     /// Close any open block before the terminal `Done` event.
     fn close_open_blocks(&mut self) -> Vec<ChatEvent> {
         let mut events = Vec::new();
-        self.close_open_text_block(&mut events);
-        self.close_open_tool_call(&mut events);
+        self.close_open_text_block(&mut events, true);
+        self.close_open_tool_call(&mut events, true);
         events
     }
 
@@ -180,7 +180,7 @@ impl StructuredEventState {
             // Otherwise, close the currently open block (if any) and start a
             // new one.
             _ => {
-                self.close_open_text_block(events);
+                self.close_open_text_block(events, false);
                 let index = self.message.content.len();
                 self.open_text_block = Some(OpenTextBlock {
                     index,
@@ -199,7 +199,7 @@ impl StructuredEventState {
     }
 
     /// Finalize the currently open text block, if present.
-    fn close_open_text_block(&mut self, events: &mut Vec<ChatEvent>) {
+    fn close_open_text_block(&mut self, events: &mut Vec<ChatEvent>, closed_at_end: bool) {
         let Some(open_block) = self.open_text_block.take() else {
             return;
         };
@@ -219,11 +219,12 @@ impl StructuredEventState {
         events.push(ChatEvent::BlockEnd {
             index: open_block.index,
             block,
+            closed_at_end,
         });
     }
 
     /// Finalize the currently open tool call, if present.
-    fn close_open_tool_call(&mut self, events: &mut Vec<ChatEvent>) {
+    fn close_open_tool_call(&mut self, events: &mut Vec<ChatEvent>, closed_at_end: bool) {
         if self.suppressing_tool_call {
             self.suppressing_tool_call = false;
             return;
@@ -242,6 +243,7 @@ impl StructuredEventState {
         events.push(ChatEvent::ToolCallEnd {
             index: open_tool_call.index,
             call,
+            closed_at_end,
         });
     }
 }
@@ -381,8 +383,13 @@ mod tests {
             events[1],
             ChatEvent::ToolCallArgumentsDelta { .. }
         ));
-        let ChatEvent::ToolCallEnd { call, .. } = &events[2] else {
-            panic!("expected tool call end");
+        let ChatEvent::ToolCallEnd {
+            call,
+            closed_at_end: true,
+            ..
+        } = &events[2]
+        else {
+            panic!("expected tool call end at the end of generation");
         };
         assert_eq!(call.name, "get_weather");
         assert_eq!(call.arguments, r#"{"city":"Paris"}"#);
@@ -441,11 +448,23 @@ mod tests {
             events[1],
             ChatEvent::ToolCallArgumentsDelta { .. }
         ));
-        let ChatEvent::ToolCallEnd { call, .. } = &events[2] else {
-            panic!("expected first tool call end");
+        let ChatEvent::ToolCallEnd {
+            call,
+            closed_at_end: false,
+            ..
+        } = &events[2]
+        else {
+            panic!("expected first tool call end before the second call");
         };
         assert_eq!(call.name, "first");
         assert!(matches!(events[3], ChatEvent::ToolCallStart { .. }));
+        assert!(matches!(
+            events[5],
+            ChatEvent::ToolCallEnd {
+                closed_at_end: true,
+                ..
+            }
+        ));
         let ChatEvent::Done { message, .. } = &events[6] else {
             panic!("expected done");
         };
@@ -633,7 +652,15 @@ mod tests {
             events[1],
             ChatEvent::ToolCallArgumentsDelta { index: 0, .. }
         ));
-        assert!(matches!(events[2], ChatEvent::ToolCallEnd { index: 0, .. }));
+        // The suppressed call's start closed the first call, which finished.
+        assert!(matches!(
+            events[2],
+            ChatEvent::ToolCallEnd {
+                index: 0,
+                closed_at_end: false,
+                ..
+            }
+        ));
         let ChatEvent::Done { message, .. } = &events[3] else {
             panic!("expected done");
         };
