@@ -97,12 +97,10 @@ impl Listener {
             }
             HttpListenerMode::BindUnix { path } => Ok(Self::Unix(UnixListener::bind(path)?)),
             HttpListenerMode::InheritedFd { fd } => {
-                let socket = inherited_socket(*fd);
                 // The Python supervisor pre-binds the socket to reserve the endpoint early, but
                 // Rust is responsible for transitioning inherited stream sockets into
                 // the listening state before accepting connections.
-                socket.listen(libc::SOMAXCONN)?;
-                Self::from_listening_socket(socket)
+                Self::from_bound_socket(inherited_socket(*fd))
             }
         }
     }
@@ -128,9 +126,11 @@ impl Listener {
         }
     }
 
-    /// Start listening with the same backlog as the standard library listeners.
+    /// Start listening on a bound socket.
     fn from_bound_socket(socket: Socket) -> Result<Self> {
-        socket.listen(128)?;
+        // A negative backlog requests the kernel maximum (`net.core.somaxconn` on Linux), as the
+        // standard library and mio do for Unix sockets.
+        socket.listen(-1)?;
         Self::from_listening_socket(socket)
     }
 
@@ -360,7 +360,7 @@ mod tests {
     use tokio::net::TcpStream;
     use uuid::Uuid;
 
-    use super::Listener;
+    use super::{BoundSocket, Listener};
     use crate::HttpListenerMode;
 
     #[tokio::test]
@@ -376,6 +376,27 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
         let _listener = Listener::from_bound_socket(socket).expect("listen on reserved socket");
         TcpStream::connect(address).await.expect("listener accepts connections");
+    }
+
+    #[tokio::test]
+    async fn reserved_unix_socket_queues_beyond_128_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("http.sock");
+        let socket = BoundSocket::bind(&HttpListenerMode::BindUnix {
+            path: path.to_str().unwrap().to_owned(),
+        })
+        .await
+        .expect("reserve Unix socket");
+        let _listener = socket.into_listener().expect("listen on reserved socket");
+        // Nothing accepts, so a non-blocking connect fails with `EAGAIN` once the
+        // backlog is full; a backlog of 128 would refuse these. A closed client's
+        // connection stays queued until accepted.
+        let address = SockAddr::unix(&path).unwrap();
+        for _ in 0..256 {
+            let client = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            client.set_nonblocking(true).unwrap();
+            client.connect(&address).expect("backlog queues 256 pending connections");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
