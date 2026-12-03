@@ -5,7 +5,7 @@
 
 use std::{fmt, str::FromStr};
 
-use llm_multimodal::{PlaceholderRange, PromptReplacement, TokenId};
+use llm_multimodal::{PromptReplacement, TokenId};
 use serde::{Deserialize, Serialize};
 
 use super::MultimodalModelInfo;
@@ -55,12 +55,13 @@ impl MultimodalModelInfo {
         let Some(rate) = rate.filter(|rate| rate.0 > 0.0) else {
             return Ok(());
         };
+        // TODO: use a processor capability flag once llm-multimodal exposes one.
         let Some(video) = self
             .video
             .as_mut()
             .filter(|video| matches!(video.spec.raw.name(), "nemotron_vl" | "nemotron_vl_tiled"))
         else {
-            bail_multimodal!("video_pruning_rate is only supported for Nemotron VL videos");
+            bail_multimodal!("video_pruning_rate is not supported for this model's video input");
         };
         self.video_pruning_rate = Some(rate);
         video.placeholder.embed_all_tokens = true;
@@ -95,10 +96,6 @@ impl VideoPruningRate {
                 std::iter::repeat_n(token, count)
             })
             .collect();
-        replacement.feature_ranges = Some(vec![PlaceholderRange {
-            offset: 0,
-            length: replacement.tokens.len(),
-        }]);
     }
 }
 
