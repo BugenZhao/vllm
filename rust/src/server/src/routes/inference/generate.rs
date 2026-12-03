@@ -40,6 +40,7 @@ pub(crate) use self::types::{GenerateRequest, GenerateSamplingParams};
 pub(crate) use self::validate::validate_request;
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, engine_error, server_error, text_request_error};
+use crate::kv_transfer::RemotePrefillGuard;
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
@@ -65,6 +66,12 @@ pub async fn generate(
     let Json(mut body) = body?;
     let request_context =
         resolve_request_context(&headers, "generate-tokens-", body.request_id.as_deref())?;
+    let mut remote_prefill = RemotePrefillGuard::arm(
+        &state,
+        &request_context.request_id,
+        request_context.data_parallel_rank,
+        body.kv_transfer_params.as_ref(),
+    );
     let lora_resolution = state.resolve_model_with_loras(body.model.as_deref()).await;
 
     let mut media = MultimodalInput::default();
@@ -129,6 +136,7 @@ pub async fn generate(
     .instrument(request_span.clone())
     .await
     .map_err(|error| text_request_error("failed to submit raw generate request", error))?;
+    remote_prefill.disarm();
 
     if stream {
         let chunk_streams = text_streams

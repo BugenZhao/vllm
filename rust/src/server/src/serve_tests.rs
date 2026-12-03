@@ -96,6 +96,15 @@ impl Llm for TestLlm {
         Ok(())
     }
 
+    async fn notify_kv_transfer_request_rejected(
+        &self,
+        _request_id: &str,
+        _kv_transfer_params: serde_json::Value,
+        _data_parallel_rank: Option<u32>,
+    ) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
         self.shut_down.store(true, Ordering::SeqCst);
         Ok(())

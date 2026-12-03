@@ -25,6 +25,7 @@ use self::types::{
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, text_request_error};
+use crate::kv_transfer::RemotePrefillGuard;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
@@ -65,11 +66,17 @@ pub(super) async fn messages(
     body: Result<Json<MessagesRequest>, JsonRejection>,
 ) -> Result<Response, AnthropicError> {
     let Json(body) = body.map_err(ApiError::from)?;
+    let ctx = resolve_request_context(&headers, "msg_", None)?;
+    let mut remote_prefill = RemotePrefillGuard::arm(
+        &state,
+        &ctx.request_id,
+        ctx.data_parallel_rank,
+        body.kv_transfer_params.as_ref(),
+    );
     let model_resolution = state
         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
         .await;
     let options = state.api_server_options;
-    let ctx = resolve_request_context(&headers, "msg_", None)?;
     let request = prepare_messages_request(body, &model_resolution, ctx)?;
     validate_max_output_tokens(
         "max_tokens",
@@ -86,6 +93,7 @@ pub(super) async fn messages(
         .instrument(span.clone())
         .await
         .map_err(|error| chat_request_error("failed to submit Messages request", error))?;
+    remote_prefill.disarm();
     if stream_requested {
         return Ok(sse_response(
             stream::messages_stream(event_stream, request_id, response_model, options)

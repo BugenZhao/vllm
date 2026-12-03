@@ -6,7 +6,7 @@
 // response body is fully drained, which closes the mock engine connection too
 // early and causes flaky `closed unexpectedly` failures.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
@@ -1541,6 +1541,304 @@ async fn generate_rejects_unparsable_data_parallel_rank_header() {
         json["error"]["message"],
         "Invalid X-data-parallel-rank header \"rank-1\": invalid digit found in string."
     );
+}
+
+/// The fields of a remote prefill release stub, with `kv_transfer_params` in
+/// key order.
+fn remote_prefill_stub_summary(stub: &EngineCoreRequest) -> serde_json::Value {
+    let sampling_params = stub.sampling_params.as_ref().expect("sampling params");
+    let kv_transfer_params =
+        sampling_params.extra_args.as_ref().expect("extra args")["kv_transfer_params"]
+            .as_object()
+            .expect("kv_transfer_params object");
+    let external_req_id = stub.external_req_id.as_deref().expect("external request ID");
+    // The engine request ID carries a random suffix.
+    assert!(stub.request_id.starts_with(&format!("{external_req_id}-")));
+    json!({
+        "external_req_id": external_req_id,
+        "abort_immediately": stub.abort_immediately,
+        "prompt_token_ids": decode_prompt_token_ids(stub),
+        "max_tokens": sampling_params.max_tokens,
+        "watermarking": sampling_params.watermarking,
+        "kv_transfer_params": kv_transfer_params.iter().collect::<BTreeMap<_, _>>(),
+        "data_parallel_rank": stub.data_parallel_rank,
+    })
+}
+
+/// A router over a scripted engine that forwards every request it is added,
+/// answering the ones it does not abort on arrival.
+async fn remote_prefill_test_app(
+    is_kv_consumer: bool,
+) -> (
+    axum::Router,
+    tokio::sync::mpsc::UnboundedReceiver<EngineCoreRequest>,
+    MockEngineTask,
+    IpcNamespace,
+) {
+    let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel();
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let mut ready = default_ready_response();
+    ready.is_kv_consumer = is_kv_consumer;
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
+        ipc.handshake_endpoint(),
+        EngineId::from_engine_index(0),
+        ready,
+        move |dealer, push| {
+            boxed_test_future(async move {
+                loop {
+                    let message = recv_engine_message(dealer).await;
+                    // Skip the aborts that release the stub streams.
+                    if message[0].as_ref() != [0x00] {
+                        continue;
+                    }
+                    let request = decode_add_request(&message);
+                    if !request.abort_immediately {
+                        let outputs = engine_outputs_for_request(
+                            &request.request_id,
+                            default_stream_output_specs(),
+                        );
+                        send_outputs(push, outputs).await;
+                    }
+                    if requests_tx.send(request).is_err() {
+                        break;
+                    }
+                }
+            })
+        },
+    ));
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(ipc.handshake_endpoint())
+            .with_model_name("test-model")
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            ),
+    )
+    .await
+    .expect("connect client");
+    let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()))
+        .with_served_model_name("test-model");
+    let app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    (app, requests_rx, engine_task, ipc)
+}
+
+/// A P/D decode request rejected before submission still reaches the engine,
+/// as a stub the engine aborts on arrival, so that the KV connector frees the
+/// prefill blocks pinned on the remote prefill node. An accepted request, and
+/// a rejected one without `do_remote_prefill`, send none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn rejected_remote_prefill_requests_notify_the_engine() {
+    let (mut app, mut requests_rx, _engine_task, _ipc) = remote_prefill_test_app(true).await;
+    let remote_prefill = json!({"do_remote_prefill": true, "remote_engine_id": "prefill-0"});
+    let mut engine_requests = Vec::new();
+    for (uri, mut body, model, kv_transfer_params, expected_status) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            "test-model",
+            remote_prefill.clone(),
+            StatusCode::OK,
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            "missing",
+            json!({"do_remote_decode": true}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            "missing",
+            remote_prefill.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi"}),
+            "missing",
+            remote_prefill.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/responses",
+            json!({"input": "hi"}),
+            "missing",
+            remote_prefill.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/inference/v1/generate",
+            json!({"token_ids": [104, 105], "sampling_params": {"max_tokens": 2}}),
+            "missing",
+            remote_prefill.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}),
+            "missing",
+            remote_prefill.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        body["model"] = json!(model);
+        body["kv_transfer_params"] = kv_transfer_params;
+        let request_id = format!("{uri}:{model}");
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("X-Request-Id", &request_id)
+                    .header("X-data-parallel-rank", "0")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), expected_status, "{request_id}");
+        to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        if body["kv_transfer_params"]["do_remote_prefill"] == true {
+            let request = tokio::time::timeout(Duration::from_secs(10), requests_rx.recv())
+                .await
+                .expect("timed out waiting for an engine request")
+                .expect("engine request");
+            engine_requests.push(if request.abort_immediately {
+                remote_prefill_stub_summary(&request)
+            } else {
+                json!({"accepted": request.request_id})
+            });
+        }
+    }
+
+    expect_test::expect![[r#"
+        [
+            Object {
+                "accepted": String("chatcmpl-/v1/chat/completions:test-model"),
+            },
+            Object {
+                "external_req_id": String("chatcmpl-/v1/chat/completions:missing"),
+                "abort_immediately": Bool(true),
+                "prompt_token_ids": Array [
+                    Number(0),
+                ],
+                "max_tokens": Number(1),
+                "watermarking": Bool(false),
+                "kv_transfer_params": Object {
+                    "do_remote_prefill": Bool(true),
+                    "remote_engine_id": String("prefill-0"),
+                },
+                "data_parallel_rank": Number(0),
+            },
+            Object {
+                "external_req_id": String("cmpl-/v1/completions:missing"),
+                "abort_immediately": Bool(true),
+                "prompt_token_ids": Array [
+                    Number(0),
+                ],
+                "max_tokens": Number(1),
+                "watermarking": Bool(false),
+                "kv_transfer_params": Object {
+                    "do_remote_prefill": Bool(true),
+                    "remote_engine_id": String("prefill-0"),
+                },
+                "data_parallel_rank": Number(0),
+            },
+            Object {
+                "external_req_id": String("resp_/v1/responses:missing"),
+                "abort_immediately": Bool(true),
+                "prompt_token_ids": Array [
+                    Number(0),
+                ],
+                "max_tokens": Number(1),
+                "watermarking": Bool(false),
+                "kv_transfer_params": Object {
+                    "do_remote_prefill": Bool(true),
+                    "remote_engine_id": String("prefill-0"),
+                },
+                "data_parallel_rank": Number(0),
+            },
+            Object {
+                "external_req_id": String("generate-tokens-/inference/v1/generate:missing"),
+                "abort_immediately": Bool(true),
+                "prompt_token_ids": Array [
+                    Number(0),
+                ],
+                "max_tokens": Number(1),
+                "watermarking": Bool(false),
+                "kv_transfer_params": Object {
+                    "do_remote_prefill": Bool(true),
+                    "remote_engine_id": String("prefill-0"),
+                },
+                "data_parallel_rank": Number(0),
+            },
+            Object {
+                "external_req_id": String("msg_/v1/messages:missing"),
+                "abort_immediately": Bool(true),
+                "prompt_token_ids": Array [
+                    Number(0),
+                ],
+                "max_tokens": Number(1),
+                "watermarking": Bool(false),
+                "kv_transfer_params": Object {
+                    "do_remote_prefill": Bool(true),
+                    "remote_engine_id": String("prefill-0"),
+                },
+                "data_parallel_rank": Number(0),
+            },
+        ]
+    "#]]
+    .assert_debug_eq(&engine_requests);
+}
+
+/// Only a KV consumer pulls, and releases, a remote prefill, so an engine
+/// without one gets no stub for a rejected decode request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn rejected_remote_prefill_requests_skip_engines_without_a_kv_consumer() {
+    let (mut app, mut requests_rx, _engine_task, _ipc) = remote_prefill_test_app(false).await;
+    for (model, expected_status) in [
+        ("missing", StatusCode::NOT_FOUND),
+        ("test-model", StatusCode::OK),
+    ] {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "kv_transfer_params": {"do_remote_prefill": true, "remote_engine_id": "prefill-0"},
+        });
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), expected_status, "{model}");
+        to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    }
+
+    // The rejected request's stub would have been spawned before the accepted
+    // request was sent; give it time to arrive.
+    let accepted = tokio::time::timeout(Duration::from_secs(10), requests_rx.recv())
+        .await
+        .expect("timed out waiting for an engine request")
+        .expect("engine request");
+    assert!(!accepted.abort_immediately);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(requests_rx.try_recv().is_err(), "unexpected engine request");
 }
 
 /// Like Python, `/inference/v1/abort_requests` parses its body as JSON
@@ -13463,6 +13761,15 @@ impl Llm for UnavailableLlm {
         Ok(())
     }
 
+    async fn notify_kv_transfer_request_rejected(
+        &self,
+        _request_id: &str,
+        _kv_transfer_params: serde_json::Value,
+        _data_parallel_rank: Option<u32>,
+    ) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+
     async fn shutdown(self: Box<Self>) -> vllm_llm::Result<()> {
         Ok(())
     }
@@ -13545,6 +13852,15 @@ impl Llm for StreamErrorLlm {
     }
 
     async fn abort(&self, _external_ids: &[String]) -> vllm_llm::Result<()> {
+        Ok(())
+    }
+
+    async fn notify_kv_transfer_request_rejected(
+        &self,
+        _request_id: &str,
+        _kv_transfer_params: serde_json::Value,
+        _data_parallel_rank: Option<u32>,
+    ) -> vllm_llm::Result<()> {
         Ok(())
     }
 

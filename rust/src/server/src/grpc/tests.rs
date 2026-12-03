@@ -1558,6 +1558,99 @@ async fn unary_generate_missing_prompt_returns_invalid_argument() {
     server_task.abort();
 }
 
+/// A P/D decode request rejected before submission still reaches the engine,
+/// as a stub the engine aborts on arrival, so that the KV connector frees the
+/// prefill blocks pinned on the remote prefill node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn rejected_remote_prefill_request_notifies_the_engine() {
+    let (stub_tx, stub_rx) = tokio::sync::oneshot::channel();
+    let mut ready = default_ready_response();
+    ready.is_kv_consumer = true;
+    let (inference_service, control_service, engine_health, _engine_task) =
+        setup_grpc_service_with_engine_script(
+            EngineId::from_engine_index(0),
+            ready,
+            Arc::new(FakeTextBackend::default()),
+            None,
+            move |dealer, _push| {
+                boxed_test_future(async move {
+                    let add = recv_engine_message(dealer).await;
+                    stub_tx.send(decode_add_request(&add)).expect("forward stub");
+                })
+            },
+        )
+        .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference_service,
+        control_service,
+        engine_health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+
+    let mut request = tonic::Request::new(pb::GenerateRequest {
+        request_id: "rejected-remote-prefill".to_string(),
+        model: "test-model".to_string(),
+        prompt: None,
+        kv: Some(pb::KvCacheParameters {
+            kv_transfer_params: Some(decode_kv_proto_struct()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    request.metadata_mut().insert(
+        "x-data-parallel-rank",
+        "0".parse().expect("valid metadata value"),
+    );
+    let status = client.generate(request).await.expect_err("should fail without prompt");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    let stub = tokio::time::timeout(Duration::from_secs(5), stub_rx)
+        .await
+        .expect("timed out waiting for the stub")
+        .expect("stub");
+    server_task.abort();
+    let sampling_params = stub.sampling_params.as_ref().expect("sampling params");
+    let kv_transfer_params =
+        sampling_params.extra_args.as_ref().expect("extra args")["kv_transfer_params"]
+            .as_object()
+            .expect("kv_transfer_params object");
+    // The engine request ID carries a random suffix.
+    assert!(stub.request_id.starts_with("rejected-remote-prefill-"));
+    expect_test::expect![[r#"
+        Object {
+            "external_req_id": String("rejected-remote-prefill"),
+            "abort_immediately": Bool(true),
+            "prompt_token_ids": Array [
+                Number(0),
+            ],
+            "max_tokens": Number(1),
+            "watermarking": Bool(false),
+            "kv_transfer_params": Object {
+                "do_remote_prefill": Bool(true),
+                "pp_size": Number(1),
+                "remote_block_ids": Array [
+                    Array [
+                        Number(7),
+                    ],
+                ],
+            },
+            "data_parallel_rank": Number(0),
+        }
+    "#]]
+    .assert_debug_eq(&serde_json::json!({
+        "external_req_id": stub.external_req_id,
+        "abort_immediately": stub.abort_immediately,
+        "prompt_token_ids": decode_prompt_token_ids(&stub),
+        "max_tokens": sampling_params.max_tokens,
+        "watermarking": sampling_params.watermarking,
+        "kv_transfer_params": kv_transfer_params.iter().collect::<BTreeMap<_, _>>(),
+        "data_parallel_rank": stub.data_parallel_rank,
+    }));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unary_generate_unconnected_data_parallel_rank_returns_invalid_argument() {

@@ -43,6 +43,7 @@ use self::types::{
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_request_error, engine_error, server_error};
+use crate::kv_transfer::RemotePrefillGuard;
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::state::AppState;
@@ -57,6 +58,12 @@ pub async fn create_responses(
     let Json(body) = body?;
     let stream_requested = body.stream.unwrap_or(false);
     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
+    let mut remote_prefill = RemotePrefillGuard::arm(
+        &state,
+        &request_context.request_id,
+        request_context.data_parallel_rank,
+        body.kv_transfer_params.as_ref(),
+    );
     let lora_resolution = state
         .resolve_model_with_loras(body.model.as_deref().filter(|model| !model.is_empty()))
         .await;
@@ -82,6 +89,7 @@ pub async fn create_responses(
         .instrument(request_span.clone())
         .await
         .map_err(|error| chat_request_error("failed to submit responses request", error))?;
+    remote_prefill.disarm();
     // Echo the values the engine uses, as Python does, rather than the request's.
     let response = build_response(
         prepared.meta,

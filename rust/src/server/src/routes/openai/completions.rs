@@ -37,6 +37,7 @@ use super::utils::metrics::PerRequestMetrics;
 use super::utils::types::{StreamResponseEnvelope, Usage};
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, bail_server_error, engine_error, server_error, text_request_error};
+use crate::kv_transfer::RemotePrefillGuard;
 use crate::lora::LoraModelResolution;
 use crate::render::RenderContext;
 use crate::routes::openai::completions::types::{
@@ -78,6 +79,12 @@ pub async fn completions(
     let Json(body) = body?;
     let stream = body.stream;
     let request_context = resolve_request_context(&headers, "cmpl-", body.request_id.as_deref())?;
+    let mut remote_prefill = RemotePrefillGuard::arm(
+        &state,
+        &request_context.request_id,
+        request_context.data_parallel_rank,
+        body.kv_transfer_params.as_ref(),
+    );
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
 
@@ -131,6 +138,8 @@ pub async fn completions(
             .instrument(request_span.clone())
             .await
             .map_err(|error| text_request_error("failed to submit completion request", error))?;
+        // The aborts of the submitted prompts release the remote prefill.
+        remote_prefill.disarm();
         streams_by_prompt.push((echo, text_streams));
     }
 

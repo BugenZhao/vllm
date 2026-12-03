@@ -141,6 +141,19 @@ impl Llm for GrpcLlm {
         })
     }
 
+    async fn notify_kv_transfer_request_rejected(
+        &self,
+        _request_id: &str,
+        _kv_transfer_params: serde_json::Value,
+        _data_parallel_rank: Option<u32>,
+    ) -> Result<()> {
+        // `generate_n` rejects `extra_args`, so no request carries
+        // `kv_transfer_params` to the remote endpoint.
+        Err(Error::Unsupported {
+            field: "kv_transfer_params",
+        })
+    }
+
     async fn shutdown(self: Box<Self>) -> Result<()> {
         Ok(())
     }
