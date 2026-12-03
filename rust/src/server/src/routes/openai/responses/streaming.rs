@@ -184,6 +184,8 @@ pub(crate) struct OutputItemStreamer {
     /// event: its status is unknown until another item starts or generation
     /// ends.
     last_item_done_pending: bool,
+    /// Whether the last completed item was still open when generation ended.
+    last_item_open_at_end: bool,
 }
 
 /// The currently streamed assistant output item.
@@ -213,6 +215,7 @@ impl OutputItemStreamer {
             tool_names,
             completed_items: Vec::new(),
             last_item_done_pending: false,
+            last_item_open_at_end: false,
         }
     }
 
@@ -245,15 +248,21 @@ impl OutputItemStreamer {
                     AssistantBlockKind::ToolCall => vec![],
                 }
             }
-            ChatEvent::BlockEnd { block, .. } => match block.kind() {
+            ChatEvent::BlockEnd {
+                block,
+                closed_at_end,
+                ..
+            } => match block.kind() {
                 AssistantBlockKind::Reasoning if !self.include_reasoning => vec![],
-                AssistantBlockKind::Reasoning => self.close_reasoning(block_text(block)),
-                AssistantBlockKind::Text => self.close_message(block_text(block)),
+                AssistantBlockKind::Reasoning => {
+                    self.close_reasoning(block_text(block), *closed_at_end)
+                }
+                AssistantBlockKind::Text => self.close_message(block_text(block), *closed_at_end),
                 // Tool-call blocks flow through the dedicated events.
                 AssistantBlockKind::ToolCall => vec![],
             },
             ChatEvent::ToolCallStart { id, name, .. } => {
-                let mut events = self.close_current(None);
+                let mut events = self.close_current(None, false);
                 events.push(self.open_function_call(id, name));
                 events
             }
@@ -263,7 +272,11 @@ impl OutputItemStreamer {
                 }
                 vec![self.function_call_delta(delta.clone())]
             }
-            ChatEvent::ToolCallEnd { call, .. } => self.close_current(Some(call)),
+            ChatEvent::ToolCallEnd {
+                call,
+                closed_at_end,
+                ..
+            } => self.close_current(Some(call), *closed_at_end),
         };
         if let Some(position) = events
             .iter()
@@ -278,20 +291,21 @@ impl OutputItemStreamer {
     /// Close any still-open item, returning the close events.
     ///
     /// `finish_reason` is `None` when the stream failed before its terminal
-    /// event. The item generation stopped in is marked incomplete when it was
-    /// cut: by the token limit (the chat layer closes open blocks before the
-    /// terminal event, so it is the last item), or by a stream failure (only
-    /// an item still open was cut).
+    /// event. The item generation stopped in is marked incomplete when the
+    /// token limit, an engine error, or a stream failure cut it. That is the
+    /// last item only if it was still open when generation ended: one closed
+    /// by a following block or call (a suppressed call, or reasoning that is
+    /// not shown) had finished.
     pub(crate) fn on_stream_end(
         &mut self,
         finish_reason: Option<&FinishReason>,
     ) -> Vec<ResponseStreamEvent> {
-        let interrupted = self.current.is_some();
-        let mut events = self.close_current(None);
+        let mut events = self.close_current(None, true);
         let cut = match finish_reason {
-            Some(FinishReason::Length) => true,
+            None | Some(FinishReason::Length | FinishReason::Error(_)) => {
+                self.last_item_open_at_end
+            }
             Some(_) => false,
-            None => interrupted,
         };
         if cut && let Some(last) = self.completed_items.last_mut() {
             last.mark_incomplete();
@@ -447,10 +461,12 @@ impl OutputItemStreamer {
     /// Close the current item, emitting the done event sequence.
     ///
     /// `final_call` overrides the streamed tool-call payload with the parser's
-    /// final tool-call block when available.
+    /// final tool-call block when available. `open_at_end` tells whether the
+    /// item was still open when generation ended.
     fn close_current(
         &mut self,
         final_call: Option<&AssistantToolCall>,
+        open_at_end: bool,
     ) -> Vec<ResponseStreamEvent> {
         let Some(open) = self.current.take() else {
             return vec![];
@@ -544,12 +560,17 @@ impl OutputItemStreamer {
         };
         self.completed_items.push(item);
         self.last_item_done_pending = true;
+        self.last_item_open_at_end = open_at_end;
         events
     }
 
     /// Close the reasoning item if it is currently open. The block text
     /// assembled by the parser is authoritative over accumulated deltas.
-    fn close_reasoning(&mut self, final_text: Option<&str>) -> Vec<ResponseStreamEvent> {
+    fn close_reasoning(
+        &mut self,
+        final_text: Option<&str>,
+        open_at_end: bool,
+    ) -> Vec<ResponseStreamEvent> {
         if let Some(OpenItem::Reasoning { text, .. }) = self.current.as_mut()
             && let Some(final_text) = final_text
         {
@@ -559,12 +580,16 @@ impl OutputItemStreamer {
             // Empty reasoning blocks never opened; nothing to close.
             return vec![];
         }
-        self.close_current(None)
+        self.close_current(None, open_at_end)
     }
 
     /// Close the message item if it is currently open. The block text
     /// assembled by the parser is authoritative over accumulated deltas.
-    fn close_message(&mut self, final_text: Option<&str>) -> Vec<ResponseStreamEvent> {
+    fn close_message(
+        &mut self,
+        final_text: Option<&str>,
+        open_at_end: bool,
+    ) -> Vec<ResponseStreamEvent> {
         if let Some(OpenItem::Message { text, .. }) = self.current.as_mut()
             && let Some(final_text) = final_text
         {
@@ -574,7 +599,7 @@ impl OutputItemStreamer {
             // Empty text blocks never opened; nothing to close.
             return vec![];
         }
-        self.close_current(None)
+        self.close_current(None, open_at_end)
     }
 }
 
@@ -610,6 +635,7 @@ mod tests {
                 name: "empty".to_string(),
                 arguments: String::new(),
             },
+            closed_at_end: true,
         });
         events.extend(streamer.on_stream_end(Some(&FinishReason::Stop(None))));
         let payloads: Vec<Value> = events
@@ -622,56 +648,143 @@ mod tests {
         assert_eq!(payloads[1]["type"], "response.output_item.done");
     }
 
-    /// The item generation stopped in is `incomplete` when the token limit or
-    /// a stream failure cut it; items that finished before stay `completed`.
+    /// The item generation stopped in is `incomplete` when the token limit, an
+    /// engine error, or a stream failure cut it; items that finished before
+    /// stay `completed`, including the last shown item when a suppressed call
+    /// or hidden reasoning was cut after it.
     #[test]
     fn item_cut_by_the_stream_end_is_incomplete() {
-        let text_delta = |index, kind, delta: &str| ChatEvent::BlockDelta {
+        let delta = |index, kind, delta: &str| ChatEvent::BlockDelta {
             index,
             kind,
             delta: delta.to_string(),
             token_count: None,
         };
-        let reasoning_then_open_text = vec![
-            text_delta(0, AssistantBlockKind::Reasoning, "think"),
-            ChatEvent::BlockEnd {
-                index: 0,
-                block: AssistantContentBlock::Reasoning {
-                    text: "think".to_string(),
+        let block_end = |index, block, closed_at_end| ChatEvent::BlockEnd {
+            index,
+            block,
+            closed_at_end,
+        };
+        let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+            text: text.to_string(),
+        };
+        let text = |text: &str| AssistantContentBlock::Text {
+            text: text.to_string(),
+        };
+        let call = |index, id: &str, closed_at_end| {
+            let call = AssistantToolCall {
+                id: id.to_string(),
+                name: "get_weather".to_string(),
+                arguments: r#"{"city":"Paris"}"#.to_string(),
+            };
+            [
+                ChatEvent::ToolCallStart {
+                    index,
+                    id: call.id.clone(),
+                    name: call.name.clone(),
                 },
-            },
-            text_delta(1, AssistantBlockKind::Text, "hel"),
+                ChatEvent::ToolCallArgumentsDelta {
+                    index,
+                    delta: call.arguments.clone(),
+                },
+                ChatEvent::ToolCallEnd {
+                    index,
+                    call,
+                    closed_at_end,
+                },
+            ]
+        };
+
+        let reasoning_then_open_text = vec![
+            delta(0, AssistantBlockKind::Reasoning, "think"),
+            block_end(0, reasoning("think"), false),
+            delta(1, AssistantBlockKind::Text, "hel"),
         ];
-        // The chat layer closes open blocks before its terminal event.
-        let mut reasoning_then_closed_text = reasoning_then_open_text.clone();
-        reasoning_then_closed_text.push(ChatEvent::BlockEnd {
-            index: 1,
-            block: AssistantContentBlock::Text {
-                text: "hel".to_string(),
-            },
-        });
+        // The chat layer closes the open block before its terminal event.
+        let mut reasoning_then_text = reasoning_then_open_text.clone();
+        reasoning_then_text.push(block_end(1, text("hel"), true));
+        let mut reasoning_then_call = vec![
+            delta(0, AssistantBlockKind::Reasoning, "think"),
+            block_end(0, reasoning("think"), false),
+        ];
+        reasoning_then_call.extend(call(0, "call_1", true));
+        // With `parallel_tool_calls: false`, the second call's start closes the
+        // first, and the second is suppressed.
+        let mut reasoning_then_call_then_suppressed = reasoning_then_call.clone();
+        let Some(ChatEvent::ToolCallEnd { closed_at_end, .. }) =
+            reasoning_then_call_then_suppressed.last_mut()
+        else {
+            unreachable!();
+        };
+        *closed_at_end = false;
+        let text_then_reasoning = vec![
+            delta(0, AssistantBlockKind::Text, "hi"),
+            block_end(0, text("hi"), false),
+            delta(1, AssistantBlockKind::Reasoning, "more"),
+            block_end(1, reasoning("more"), true),
+        ];
+        let engine_error = || Some(FinishReason::Error(None));
         let cases = [
-            ("stream failure, item open", &reasoning_then_open_text, None),
             (
-                "stream failure, items closed",
-                &reasoning_then_closed_text,
+                "stream failure, item open",
+                &reasoning_then_open_text,
+                true,
                 None,
             ),
             (
-                "length",
-                &reasoning_then_closed_text,
+                "length, text",
+                &reasoning_then_text,
+                true,
                 Some(FinishReason::Length),
             ),
             (
-                "stop",
-                &reasoning_then_closed_text,
+                "stop, text",
+                &reasoning_then_text,
+                true,
                 Some(FinishReason::stop_eos()),
+            ),
+            (
+                "engine error, text",
+                &reasoning_then_text,
+                true,
+                engine_error(),
+            ),
+            (
+                "engine error, call",
+                &reasoning_then_call,
+                true,
+                engine_error(),
+            ),
+            (
+                "engine error, call then suppressed call",
+                &reasoning_then_call_then_suppressed,
+                true,
+                engine_error(),
+            ),
+            (
+                "length, call then suppressed call",
+                &reasoning_then_call_then_suppressed,
+                true,
+                Some(FinishReason::Length),
+            ),
+            (
+                "length, text then reasoning",
+                &text_then_reasoning,
+                true,
+                Some(FinishReason::Length),
+            ),
+            (
+                "length, text then hidden reasoning",
+                &text_then_reasoning,
+                false,
+                Some(FinishReason::Length),
             ),
         ];
 
         let mut lines = Vec::new();
-        for (name, events, finish_reason) in cases {
-            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        for (name, events, include_reasoning, finish_reason) in cases {
+            let mut streamer =
+                OutputItemStreamer::new(include_reasoning, ResponsesToolNames::default());
             let mut stream_events = Vec::new();
             for event in events {
                 stream_events.extend(streamer.on_event(event));
@@ -688,13 +801,20 @@ mod tests {
                 })
                 .collect();
             let output: Vec<String> = streamer.into_output_items().iter().map(status).collect();
-            lines.push(format!("{name}: done {done:?}, output {output:?}"));
+            assert_eq!(done, output, "{name}");
+            lines.push(format!("{name}: {output:?}"));
         }
         expect_test::expect![[r#"
-            stream failure, item open: done ["completed", "incomplete"], output ["completed", "incomplete"]
-            stream failure, items closed: done ["completed", "completed"], output ["completed", "completed"]
-            length: done ["completed", "incomplete"], output ["completed", "incomplete"]
-            stop: done ["completed", "completed"], output ["completed", "completed"]"#]].assert_eq(&lines.join("\n"));
+            stream failure, item open: ["completed", "incomplete"]
+            length, text: ["completed", "incomplete"]
+            stop, text: ["completed", "completed"]
+            engine error, text: ["completed", "incomplete"]
+            engine error, call: ["completed", "incomplete"]
+            engine error, call then suppressed call: ["completed", "completed"]
+            length, call then suppressed call: ["completed", "completed"]
+            length, text then reasoning: ["completed", "incomplete"]
+            length, text then hidden reasoning: ["completed"]"#]]
+        .assert_eq(&lines.join("\n"));
     }
 
     #[test]
@@ -710,6 +830,7 @@ mod tests {
                 block: AssistantContentBlock::Reasoning {
                     text: String::new(),
                 },
+                closed_at_end: false,
             },
             ChatEvent::BlockStart {
                 index: 1,
@@ -726,6 +847,7 @@ mod tests {
                 block: AssistantContentBlock::Text {
                     text: "hi".to_string(),
                 },
+                closed_at_end: true,
             },
         ] {
             streamer.on_event(&event);

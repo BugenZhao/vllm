@@ -1564,6 +1564,7 @@ mod tests {
                 block: AssistantContentBlock::Reasoning {
                     text: "think".to_string(),
                 },
+                closed_at_end: false,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1687,6 +1688,7 @@ mod tests {
                     name: "get_weather".to_string(),
                     arguments: r#"{"city":"Paris"}"#.to_string(),
                 },
+                closed_at_end: true,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),

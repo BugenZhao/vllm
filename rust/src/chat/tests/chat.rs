@@ -473,6 +473,7 @@ async fn chat_streams_text_events() {
             block: AssistantContentBlock::Text {
                 text: "Hi".to_string(),
             },
+            closed_at_end: true,
         }
     );
 
@@ -573,6 +574,7 @@ async fn chat_stream_waits_for_complete_utf8_before_emitting() {
             block: AssistantContentBlock::Text {
                 text: "你".to_string(),
             },
+            closed_at_end: true,
         }
     );
 
@@ -660,6 +662,7 @@ async fn chat_stream_flushes_held_text_on_finish() {
             block: AssistantContentBlock::Text {
                 text: "ok st".to_string(),
             },
+            closed_at_end: true,
         }
     );
 
@@ -848,6 +851,7 @@ async fn chat_stream_preserves_terminal_stop_token_when_requested() {
             block: AssistantContentBlock::Text {
                 text: "Hi!".to_string(),
             },
+            closed_at_end: true,
         }
     );
 
@@ -955,6 +959,7 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             block: AssistantContentBlock::Reasoning {
                 text: "reason more".to_string(),
             },
+            closed_at_end: false,
         }
     );
     assert_eq!(
@@ -980,6 +985,7 @@ async fn chat_stream_separates_reasoning_blocks_automatically() {
             block: AssistantContentBlock::Text {
                 text: "answer".to_string(),
             },
+            closed_at_end: true,
         }
     );
 

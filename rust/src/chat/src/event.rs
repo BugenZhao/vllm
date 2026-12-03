@@ -219,6 +219,10 @@ pub enum ChatEvent {
     BlockEnd {
         index: usize,
         block: AssistantContentBlock,
+        /// Whether the block was still open when generation ended, so it was
+        /// closed just before `Done` rather than by a following block or tool
+        /// call (a suppressed one included).
+        closed_at_end: bool,
     },
     /// One tool call has started.
     ToolCallStart {
@@ -233,6 +237,9 @@ pub enum ChatEvent {
     ToolCallEnd {
         index: usize,
         call: AssistantToolCall,
+        /// Whether the call was still open when generation ended; see
+        /// [`Self::BlockEnd::closed_at_end`].
+        closed_at_end: bool,
     },
     /// Terminal event carrying the final assembled assistant message and finish
     /// metadata.
