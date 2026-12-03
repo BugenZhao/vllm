@@ -23,8 +23,9 @@ use self::types::{
     ContextManagement, CountTokensResponse, MessagesInput, MessagesRequest, MessagesResponse,
     MessagesStopReason,
 };
-use crate::config::ApiServerOptions;
+use crate::config::{AnthropicDisabledThinkingEffort, ApiServerOptions};
 use crate::error::{ApiError, chat_request_error, text_request_error};
+use crate::routes::openai::utils::types::ReasoningEffort;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{LoggedOutput, assistant_output_text};
 use crate::state::AppState;
@@ -38,7 +39,12 @@ pub(super) async fn count_tokens(
     let Json(body) = body.map_err(ApiError::from)?;
     let model_resolution = state.resolve_model_with_loras(Some(&body.model)).await;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_chat_request(body, &model_resolution, ctx)?;
+    let request = prepare_chat_request(
+        body,
+        &model_resolution,
+        ctx,
+        disabled_thinking_effort(&state).await?,
+    )?;
     let text_request = state
         .chat
         .request_processor()
@@ -70,7 +76,12 @@ pub(super) async fn messages(
         .await;
     let options = state.api_server_options;
     let ctx = resolve_request_context(&headers, "msg_", None)?;
-    let request = prepare_messages_request(body, &model_resolution, ctx)?;
+    let request = prepare_messages_request(
+        body,
+        &model_resolution,
+        ctx,
+        disabled_thinking_effort(&state).await?,
+    )?;
     validate_max_output_tokens(
         "max_tokens",
         request.sampling_params.max_tokens,
@@ -131,6 +142,49 @@ pub(super) async fn messages(
     .instrument(span)
     .await?;
     Ok(Json(response).into_response())
+}
+
+/// The values of `output_config.effort`, all of which reason.
+const REASONING_EFFORTS: [ReasoningEffort; 5] = [
+    ReasoningEffort::Low,
+    ReasoningEffort::Medium,
+    ReasoningEffort::High,
+    ReasoningEffort::XHigh,
+    ReasoningEffort::Max,
+];
+
+/// The `reasoning_effort` of requests whose thinking is `disabled` or
+/// `between_tools`. `auto` takes `none` when it renders with reasoning off,
+/// unlike every effort of `output_config.effort`, and `low` otherwise.
+async fn disabled_thinking_effort(state: &AppState) -> Result<ReasoningEffort, ApiError> {
+    if let AnthropicDisabledThinkingEffort::Fixed(effort) =
+        state.api_server_options.anthropic_disabled_thinking_effort
+    {
+        return Ok(effort);
+    }
+    let probe = async {
+        let disables = state
+            .chat
+            .request_processor()
+            .effort_disables_reasoning(
+                ReasoningEffort::None.as_str(),
+                &REASONING_EFFORTS.map(ReasoningEffort::as_str),
+            )
+            .await
+            .map_err(|error| chat_request_error("failed to probe reasoning effort", error))?;
+        let effort = if disables {
+            ReasoningEffort::None
+        } else {
+            ReasoningEffort::Low
+        };
+        tracing::info!(
+            "Anthropic thinking.type=disabled/between_tools maps to reasoning_effort={:?}",
+            effort.as_str()
+        );
+        Ok(effort)
+    };
+    let cell = &state.anthropic_auto_disabled_thinking_effort;
+    cell.get_or_try_init(|| probe).await.copied()
 }
 
 fn log_message_completion(

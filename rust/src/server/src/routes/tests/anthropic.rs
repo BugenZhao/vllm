@@ -455,6 +455,104 @@ async fn thinking_controls_reach_renderer_and_engine() {
     }
 }
 
+/// `auto` disables thinking with `none` only where the template turns
+/// reasoning off with it, and `--anthropic-disabled-thinking-effort` overrides
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn disabled_thinking_effort_follows_the_template_unless_configured() {
+    use std::collections::HashMap;
+
+    use crate::config::AnthropicDisabledThinkingEffort::{Auto, Fixed};
+    use crate::routes::openai::utils::types::ReasoningEffort;
+
+    // Renders every effort but `low` and `high`, `none` included, as the
+    // maximum effort, like GLM-5.3's template.
+    const NONE_AS_MAX_TEMPLATE: &str = concat!(
+        "{{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'maximum' }}|",
+        "{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+    );
+    // Turns reasoning off only for `minimal`.
+    const MINIMAL_TEMPLATE: &str = concat!(
+        "{{ 'off' if reasoning_effort == 'minimal' else 'on' }}|",
+        "{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+    );
+    let none_as_minimal = || [("none".to_string(), "minimal".to_string())].into();
+    for (template, option, effort_map, thinking, expected_prompt) in [
+        (
+            REASONING_TEMPLATE,
+            Auto,
+            HashMap::new(),
+            "disabled",
+            "none|false|user::Hi;",
+        ),
+        (
+            NONE_AS_MAX_TEMPLATE,
+            Auto,
+            HashMap::new(),
+            "disabled",
+            "low|user:Hi;",
+        ),
+        (
+            NONE_AS_MAX_TEMPLATE,
+            Auto,
+            HashMap::new(),
+            "between_tools",
+            "low|user:Hi;",
+        ),
+        // `auto` probes the efforts as `--reasoning-effort-map` rewrites them.
+        (
+            MINIMAL_TEMPLATE,
+            Auto,
+            none_as_minimal(),
+            "disabled",
+            "off|user:Hi;",
+        ),
+        (
+            NONE_AS_MAX_TEMPLATE,
+            Fixed(ReasoningEffort::None),
+            HashMap::new(),
+            "disabled",
+            "maximum|user:Hi;",
+        ),
+        (
+            REASONING_TEMPLATE,
+            Fixed(ReasoningEffort::Low),
+            HashMap::new(),
+            "disabled",
+            "low|true|user::Hi;",
+        ),
+    ] {
+        let expected_tokens = token_ids(expected_prompt);
+        let expected_count = expected_tokens.len();
+        let backend = hf_chat_backend(template).await;
+        let (chat, engine_task) = test_chat_with_ready_and_engine_request_check(
+            default_ready_response(),
+            move |llm| {
+                ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend)
+                    .with_reasoning_effort_map(effort_map)
+            },
+            move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected_tokens),
+        )
+        .await;
+        let mut app = build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(ApiServerOptions {
+                    anthropic_disabled_thinking_effort: option,
+                    ..Default::default()
+                }),
+        ));
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi"}], "thinking": {"type": thinking}});
+        let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{count}");
+        assert_eq!(count["input_tokens"], expected_count, "{expected_prompt}");
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        engine_task.finish().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn messages_strip_billing_headers_only_from_system_instructions() {

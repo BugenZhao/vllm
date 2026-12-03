@@ -11,9 +11,9 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBacke
 use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
 use vllm_managed_engine::data_parallel::DataParallelTopology;
 use vllm_server::{
-    AdmissionLimits, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
-    GenerationConfigMode, HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RendererSelection,
+    AdmissionLimits, AnthropicDisabledThinkingEffort, DecisionsReadStrategy, EngineCoreConfig,
+    FingerprintMode, GenerationConfigMode, HttpListenerMode, LoraModulePath, OutputLogConfig,
+    OutputLogging, ParserSelection, ReasoningEffort, RendererSelection,
 };
 use vllm_text::backend::hf::{HfToken, ModelSource};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -331,6 +331,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: Auto,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -2342,6 +2343,44 @@ fn frontend_args_json_passes_reasoning_effort_map_into_config() {
 }
 
 #[test]
+fn anthropic_disabled_thinking_effort_reaches_config() {
+    let serve = |flags: &[&str]| {
+        let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
+            .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve args");
+        };
+        args.to_server_config().api_server_options.anthropic_disabled_thinking_effort
+    };
+    assert_eq!(serve(&[]), AnthropicDisabledThinkingEffort::Auto);
+    assert_eq!(
+        serve(&["--anthropic-disabled-thinking-effort", "xhigh"]),
+        AnthropicDisabledThinkingEffort::Fixed(ReasoningEffort::XHigh)
+    );
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","anthropic_disabled_thinking_effort":"none"}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert_eq!(
+        args.into_config().server.api_server_options.anthropic_disabled_thinking_effort,
+        AnthropicDisabledThinkingEffort::Fixed(ReasoningEffort::None)
+    );
+}
+
+#[test]
 fn serve_rejects_unknown_reasoning_effort_map_key() {
     let error = Cli::try_parse_from([
         "vllm-rs",
@@ -2582,6 +2621,7 @@ fn frontend_args_accept_json() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: Auto,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -4169,6 +4209,7 @@ fn serve_args_accept_handshake_aliases() {
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
+                        anthropic_disabled_thinking_effort: Auto,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
@@ -4526,6 +4567,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4688,6 +4730,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {
@@ -4953,6 +4996,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     request_body_log_level: Some(
                         Debug,
                     ),
+                    anthropic_disabled_thinking_effort: Auto,
                 },
                 fingerprint_mode: Full,
                 cors: CorsConfig {

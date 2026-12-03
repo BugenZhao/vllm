@@ -22,6 +22,7 @@ use crate::lora::{
 };
 use crate::model_names::ServedModelNames;
 use crate::routes::decisions::NextTokenReads;
+use crate::routes::openai::utils::types::ReasoningEffort;
 use crate::runtime::build_request_runtime;
 use crate::server_info::{ServerInfoConfigFormat, ServerInfoSnapshot};
 
@@ -69,6 +70,9 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// `reasoning_effort` that `auto` resolves to for Anthropic requests with
+    /// thinking turned off, probed on first use.
+    pub(crate) anthropic_auto_disabled_thinking_effort: tokio::sync::OnceCell<ReasoningEffort>,
 }
 
 impl AppState {
@@ -101,6 +105,7 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            anthropic_auto_disabled_thinking_effort: tokio::sync::OnceCell::new(),
         }
     }
 
