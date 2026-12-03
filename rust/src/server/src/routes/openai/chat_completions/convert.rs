@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 use itertools::Itertools as _;
 use vllm_chat::{
-    AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
+    AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
@@ -16,8 +16,8 @@ use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_requ
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format;
 use crate::routes::openai::utils::types::{
-    ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
-    VllmXargs,
+    AllowedTools, ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject,
+    ToolChoiceValue, VllmXargs,
 };
 use crate::routes::openai::utils::{resolve_generation_prompt_truncation, resolve_n};
 use crate::utils::{
@@ -66,6 +66,9 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
+    /// Whether the request forces a tool call: `required`, `allowed_tools` in
+    /// `required` mode, or a named function.
+    pub forces_tool_calls: bool,
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -127,6 +130,19 @@ pub(super) fn prepare_chat_request(
         &request.tool_choice,
         Some(ToolChoice::Object(ToolChoiceObject::Function { .. }))
     );
+    let forces_tool_calls = is_named_tool_choice
+        || matches!(
+            &request.tool_choice,
+            Some(
+                ToolChoice::Value(ToolChoiceValue::Required)
+                    | ToolChoice::Object(ToolChoiceObject::AllowedTools {
+                        allowed_tools: AllowedTools {
+                            mode: AllowedToolsMode::Required,
+                            ..
+                        },
+                    })
+            )
+        );
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
     // behavior.
@@ -247,6 +263,7 @@ pub(super) fn prepare_chat_request(
             return_tokens_as_token_ids: request.return_tokens_as_token_ids,
             return_weight_versions: request.return_weight_versions.unwrap_or(false),
             is_named_tool_choice,
+            forces_tool_calls,
         },
         chat_request,
     })
