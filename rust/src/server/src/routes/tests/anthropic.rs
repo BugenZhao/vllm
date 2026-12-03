@@ -53,6 +53,8 @@ async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
             files,
             "test-model".into(),
             vllm_chat::LoadModelBackendsOptions {
+                // Any parser, so that requests may offer tools.
+                tool_call_parser: ParserSelection::Explicit("hermes".to_string()),
                 language_model_only: true,
                 ..Default::default()
             },
@@ -476,6 +478,128 @@ async fn messages_strip_billing_headers_only_from_system_instructions() {
     let (status, response) = post_json(&mut app, "/v1/messages", body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     engine_task.finish().await;
+}
+
+const TOOLS_TEMPLATE: &str = concat!(
+    "{% for tool in tools %}{{ tool.function.name }}",
+    "{% if tool.function.defer_loading %}*{% endif %};{% endfor %}|",
+    "{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}",
+);
+
+fn tool_change(kind: &str, name: &str) -> serde_json::Value {
+    json!({"type": kind, "tool": {"type": "tool_reference", "name": name}})
+}
+
+/// `tool_addition`/`tool_removal` blocks decide which tools the chat template
+/// is given, since it has no other way to see them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn system_message_tool_changes_resolve_the_rendered_tools() {
+    let backend = hf_chat_backend(TOOLS_TEMPLATE).await;
+    let text = json!({"type": "text", "text": "Tools changed."});
+    let definition = json!({"type": "tool_addition", "tool": {"type": "tool_definition",
+        "definition": {"name": "db_query", "input_schema": {}}}});
+    for (system_messages, expected_tools) in [
+        // A deferred tool added by reference is no longer deferred.
+        (
+            json!([[text, tool_change("tool_addition", "search")]]),
+            "bash;search;fetch*;",
+        ),
+        (
+            json!([[text, tool_change("tool_removal", "bash")]]),
+            "search*;fetch*;",
+        ),
+        // Changes accumulate across messages, a removed tool comes back at its
+        // declared position, and a system message with only tool changes
+        // renders nothing.
+        (
+            json!([
+                [
+                    tool_change("tool_removal", "fetch"),
+                    tool_change("tool_removal", "bash")
+                ],
+                [text, tool_change("tool_addition", "bash")]
+            ]),
+            "bash;search*;",
+        ),
+        (json!([[text, definition]]), "bash;search*;fetch*;db_query;"),
+    ] {
+        let expected = token_ids(&format!(
+            "{expected_tools}|user:Hello;system:Tools changed.;"
+        ));
+        let expected_count = expected.len();
+        let backend = backend.clone();
+        let (mut app, engine_task) = test_app_with_chat_and_engine_request_check(
+            move |llm| ChatLlm::new(TextLlm::new(llm, Arc::new(FakeChatBackend::new())), backend),
+            move |request| assert_eq!(decode_prompt_token_ids(request).unwrap(), expected),
+        )
+        .await;
+        let mut messages = vec![json!({"role": "user", "content": "Hello"})];
+        messages.extend(
+            system_messages
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|content| json!({"role": "system", "content": content})),
+        );
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "max_tokens": 64,
+            "tools": [
+                {"name": "bash", "input_schema": {}},
+                {"name": "search", "input_schema": {}, "defer_loading": true},
+                {"name": "fetch", "input_schema": {}, "defer_loading": true},
+            ],
+            "messages": messages});
+        let (status, count) = post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{count}");
+        assert_eq!(count["input_tokens"], expected_count);
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        engine_task.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn invalid_tool_changes_are_rejected() {
+    let (mut app, _engine_task) = test_app().await;
+    let with_system_message = |content| json!([{"role": "user", "content": "Hi"}, {"role": "system", "content": content}]);
+    let addition = tool_change("tool_addition", "get_weather");
+    let removal = tool_change("tool_removal", "get_weather");
+    for (overrides, detail) in [
+        (
+            json!({"messages":
+                with_system_message(json!([tool_change("tool_addition", "missing")]))}),
+            "tool_addition references tool 'missing', which is not declared in tools",
+        ),
+        (
+            json!({"messages": with_system_message(json!([{"type": "tool_removal",
+                "tool": {"type": "tool_definition", "definition": weather_tool()}}]))}),
+            "tool_definition",
+        ),
+        // Tool changes are only allowed in `role: "system"` messages.
+        (
+            json!({"messages": [{"role": "user", "content": [addition]}]}),
+            "tool_addition",
+        ),
+        (json!({"system": [addition]}), "tool_addition"),
+        // A removed tool can no longer be chosen.
+        (
+            json!({"messages": with_system_message(json!([removal])),
+                "tool_choice": {"type": "tool", "name": "get_weather"}}),
+            "get_weather",
+        ),
+    ] {
+        let mut body = messages_request();
+        body["tools"] = json!([weather_tool()]);
+        body.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+        for endpoint in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let (status, response) = post_json(&mut app, endpoint, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {response}");
+            assert_eq!(response["error"]["type"], "invalid_request_error");
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(message.contains(detail), "{body}: {response}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

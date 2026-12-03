@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{
@@ -12,9 +14,9 @@ use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsPara
 
 use super::types::{
     AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
-    MessagesRequest, OutputConfig, OutputEffort, OutputFormat, TextBlock, TextContent,
-    ThinkingConfig, ToolChoice, ToolChoiceKind, ToolResultBlock, ToolResultContent, UserContent,
-    UserInputBlock,
+    MessagesRequest, OutputConfig, OutputEffort, OutputFormat, SystemBlock, SystemContent,
+    TextBlock, TextContent, ThinkingConfig, ToolAddition, ToolChoice, ToolChoiceKind, ToolRemoval,
+    ToolResultBlock, ToolResultContent, UserContent, UserInputBlock,
 };
 use super::validate::{validate_messages_input, validate_messages_request};
 use crate::error::{ApiError, chat_request_error, invalid_request};
@@ -94,10 +96,12 @@ pub(super) fn prepare_chat_request(
             messages.push(ChatMessage::system(text));
         }
     }
+    let mut tool_changes = Vec::new();
     for message in input.messages {
-        append_message(&mut messages, message);
+        append_message(&mut messages, &mut tool_changes, message);
     }
-    let tool_context = resolve_tool_context(&messages, input.tools, input.tool_choice)?;
+    let tool_context =
+        resolve_tool_context(&messages, input.tools, tool_changes, input.tool_choice)?;
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
         if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty())));
     Ok(ChatRequest {
@@ -137,13 +141,15 @@ pub(super) fn prepare_chat_request(
 fn resolve_tool_context(
     messages: &[ChatMessage],
     tools: Option<Vec<ClientTool>>,
+    tool_changes: Vec<ToolChange>,
     tool_choice: Option<ToolChoice>,
 ) -> Result<ResolvedToolContext, ApiError> {
-    let tools = tools
+    let mut tools = tools
         .unwrap_or_default()
         .into_iter()
         .map(ChatTool::try_from)
         .collect::<Result<Vec<_>, _>>()?;
+    apply_tool_changes(&mut tools, tool_changes)?;
     let (tool_choice, parallel) = match tool_choice {
         Some(choice) => (
             Some(match choice.kind {
@@ -160,22 +166,75 @@ fn resolve_tool_context(
         .map_err(|error| chat_request_error("invalid Messages tools", error))
 }
 
+/// A `tool_addition` or `tool_removal` block of a system message.
+enum ToolChange {
+    Addition(ToolAddition),
+    Removal(ToolRemoval),
+}
+
+/// Apply the tool changes in `messages` order to `tools`.
+///
+/// Chat templates see a single tool list, so this resolves the tools in effect at the end of the
+/// conversation: a tool added by reference is no longer deferred, a tool added by value is
+/// declared, and a removed tool is dropped.
+fn apply_tool_changes(tools: &mut Vec<ChatTool>, changes: Vec<ToolChange>) -> Result<(), ApiError> {
+    let mut removed = HashSet::new();
+    for change in changes {
+        match change {
+            ToolChange::Addition(ToolAddition::ToolDefinition { definition }) => {
+                let tool = ChatTool::try_from(definition)?;
+                removed.remove(&tool.name);
+                match tools.iter_mut().find(|declared| declared.name == tool.name) {
+                    Some(declared) => *declared = tool,
+                    None => tools.push(tool),
+                }
+            }
+            ToolChange::Addition(ToolAddition::ToolReference { name }) => {
+                find_declared_tool(tools, "tool_addition", &name)?.defer_loading = None;
+                removed.remove(&name);
+            }
+            ToolChange::Removal(ToolRemoval::ToolReference { name }) => {
+                find_declared_tool(tools, "tool_removal", &name)?;
+                removed.insert(name);
+            }
+        }
+    }
+    tools.retain(|tool| !removed.contains(&tool.name));
+    Ok(())
+}
+
+fn find_declared_tool<'a>(
+    tools: &'a mut [ChatTool],
+    block: &str,
+    name: &str,
+) -> Result<&'a mut ChatTool, ApiError> {
+    tools.iter_mut().find(|tool| tool.name == name).ok_or_else(|| {
+        invalid_request!(
+            param = "messages",
+            "{block} references tool '{name}', which is not declared in tools"
+        )
+    })
+}
+
 impl MessagesInput {
     fn strip_system_billing_headers(&mut self) {
         if let Some(system_content) = &mut self.system {
             system_content.strip_billing_headers();
         }
-        self.messages.retain_mut(|message| match message {
-            InputMessage::System { content } => content.strip_billing_headers(),
-            _ => true,
-        });
     }
 }
 
-fn append_message(messages: &mut Vec<ChatMessage>, message: InputMessage) {
+fn append_message(
+    messages: &mut Vec<ChatMessage>,
+    tool_changes: &mut Vec<ToolChange>,
+    message: InputMessage,
+) {
     match message {
         InputMessage::System { content } => {
-            messages.push(ChatMessage::developer(content.into_content(), None));
+            let mut content = content.split_tool_changes(tool_changes);
+            if content.strip_billing_headers() {
+                messages.push(ChatMessage::developer(content.into_content(), None));
+            }
         }
         InputMessage::Assistant { content } => messages.push(match content {
             AssistantContent::Text(text) => ChatMessage::assistant_text(text),
@@ -346,6 +405,35 @@ impl From<OutputEffort> for EffortValue {
             OutputEffort::XHigh => "xhigh",
             OutputEffort::Max => "max",
         })
+    }
+}
+
+impl SystemContent {
+    /// Move the tool changes into `tool_changes` and return the text the message shows.
+    fn split_tool_changes(self, tool_changes: &mut Vec<ToolChange>) -> TextContent {
+        let blocks = match self {
+            Self::Text(text) => return TextContent::Text(text),
+            Self::Blocks(blocks) => blocks,
+        };
+        TextContent::Blocks(
+            blocks
+                .into_iter()
+                .filter_map(|block| match block {
+                    SystemBlock::Text { text, .. } => Some(TextBlock::Text {
+                        text,
+                        cache_control: None,
+                    }),
+                    SystemBlock::ToolAddition { tool, .. } => {
+                        tool_changes.push(ToolChange::Addition(tool));
+                        None
+                    }
+                    SystemBlock::ToolRemoval { tool, .. } => {
+                        tool_changes.push(ToolChange::Removal(tool));
+                        None
+                    }
+                })
+                .collect(),
+        )
     }
 }
 
