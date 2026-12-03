@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use tracing::warn;
 use vllm_text::Prompt;
 
+use crate::EffortValue;
 use crate::error::Result;
 use crate::request::ChatRequest;
 
@@ -94,6 +95,20 @@ pub trait ChatRenderer: Send + Sync {
     /// fill-in-the-middle prompt text, or `None` if the model has none.
     fn render_completion_suffix(&self, _prompt: &str, _suffix: &str) -> Option<String> {
         None
+    }
+
+    /// Whether a request with `reasoning_effort: effort` renders with
+    /// reasoning off: it renders, and differently from a request with each of
+    /// `reasoning_efforts`. Rendering may block.
+    ///
+    /// Renderers that resolve reasoning through the shared controls take
+    /// `none` as their sentinel for disabled reasoning.
+    fn effort_disables_reasoning(
+        &self,
+        effort: &EffortValue,
+        reasoning_efforts: &[EffortValue],
+    ) -> bool {
+        effort.as_str() == Some("none") && !reasoning_efforts.contains(effort)
     }
 }
 

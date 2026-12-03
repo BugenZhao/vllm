@@ -2420,6 +2420,28 @@ async fn test_app_with_ready_and_engine_request_check<F>(
 where
     F: FnOnce(&EngineCoreRequest) + Send + 'static,
 {
+    let (chat, engine_task) =
+        test_chat_with_ready_and_engine_request_check(ready_response, build_chat, check_request)
+            .await;
+    (
+        build_router(Arc::new(AppState::new(
+            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+            chat,
+        ))),
+        engine_task,
+    )
+}
+
+/// The chat facade of [`test_app_with_ready_and_engine_request_check`], for
+/// tests that build their own app state.
+async fn test_chat_with_ready_and_engine_request_check<F>(
+    ready_response: vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse,
+    build_chat: impl FnOnce(EngineCoreLlm) -> ChatLlm,
+    check_request: F,
+) -> (ChatLlm, MockEngineTask)
+where
+    F: FnOnce(&EngineCoreRequest) + Send + 'static,
+{
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
     let engine_id = b"engine-openai-check-request".to_vec();
@@ -2453,14 +2475,7 @@ where
     .await
     .expect("connect client");
 
-    let chat = build_chat(test_llm(client));
-    (
-        build_router(Arc::new(AppState::new(
-            vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-            chat,
-        ))),
-        engine_task,
-    )
+    (build_chat(test_llm(client)), engine_task)
 }
 
 async fn test_chat_with_engine_handle() -> (ChatLlm, MockEngineTask) {

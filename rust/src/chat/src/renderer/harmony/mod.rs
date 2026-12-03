@@ -330,6 +330,11 @@ impl ChatRenderer for HarmonyChatRenderer {
             effective_template_kwargs: reasoning.template_kwargs(request),
         })
     }
+
+    /// Harmony has no mode without reasoning and rejects `none`.
+    fn effort_disables_reasoning(&self, _: &EffortValue, _: &[EffortValue]) -> bool {
+        false
+    }
 }
 
 /// Facts about the whole conversation that individual messages depend on.

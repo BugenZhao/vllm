@@ -43,12 +43,13 @@ use vllm_managed_engine::cli::{
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
-    AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    AccessLogConfig, AdmissionLimits, AnthropicDisabledThinkingEffort, ApiServerOptions,
+    ChatTemplateContentFormatOption, CoordinatorMode, CorsConfig, CustomHistogramBuckets,
+    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS,
+    DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
+    DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
+    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
+    RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -544,6 +545,18 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     #[serde(default)]
     pub reasoning_effort_map: Option<ReasoningEffortMap>,
+
+    /// The `reasoning_effort` used for Anthropic Messages and token counting
+    /// requests with `thinking: {"type": "disabled"}` or
+    /// `thinking: {"type": "between_tools"}`. `none` turns thinking off for
+    /// models that support it; `low` suits models that always think (e.g.
+    /// GLM-5.3) or reject `none` (e.g. gpt-oss). `auto` (default) uses `low`
+    /// when the renderer rejects `none` or renders it the same as a thinking
+    /// effort, and `none` otherwise.
+    #[arg(long, value_enum, default_value_t)]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffortArg,
+
     /// Whether to trust the chat template provided in the request. If False,
     /// the server will always use the chat template specified by
     /// `--chat-template` or the ones from tokenizer. Only the HF chat-template
@@ -1325,6 +1338,9 @@ impl SharedRuntimeArgs {
             max_completion_prompts: self
                 .max_completion_prompts
                 .unwrap_or(DEFAULT_MAX_COMPLETION_PROMPTS),
+            anthropic_disabled_thinking_effort: self
+                .anthropic_disabled_thinking_effort
+                .server_option(),
             request_body_log_level: match self.request_body_log_level.as_deref() {
                 None => Some(LogLevel::Debug),
                 // Like Python, a name that is no logging level logs no bodies.
@@ -1387,6 +1403,36 @@ impl From<DecisionsReadStrategyArg> for DecisionsReadStrategy {
         match strategy {
             DecisionsReadStrategyArg::NextToken => Self::NextToken,
         }
+    }
+}
+
+/// `--anthropic-disabled-thinking-effort` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicDisabledThinkingEffortArg {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+    #[value(name = "xhigh")]
+    XHigh,
+    Max,
+}
+
+impl AnthropicDisabledThinkingEffortArg {
+    fn server_option(self) -> AnthropicDisabledThinkingEffort {
+        let effort = match self {
+            Self::Auto => return AnthropicDisabledThinkingEffort::Auto,
+            Self::None => ReasoningEffort::None,
+            Self::Low => ReasoningEffort::Low,
+            Self::Medium => ReasoningEffort::Medium,
+            Self::High => ReasoningEffort::High,
+            Self::XHigh => ReasoningEffort::XHigh,
+            Self::Max => ReasoningEffort::Max,
+        };
+        AnthropicDisabledThinkingEffort::Fixed(effort)
     }
 }
 

@@ -127,6 +127,22 @@ pub struct ApiServerOptions {
     /// accepts no other level there.
     #[educe(Default(expression = Some(LogLevel::Debug)))]
     pub request_body_log_level: Option<LogLevel>,
+    /// `reasoning_effort` of Anthropic Messages and token counting requests
+    /// whose thinking is `disabled` or `between_tools`
+    /// (`--anthropic-disabled-thinking-effort`).
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
+}
+
+/// `reasoning_effort` that Anthropic requests with thinking turned off render
+/// with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub enum AnthropicDisabledThinkingEffort {
+    /// `none` if it turns reasoning off for the model, else `low`: models that
+    /// always reason reject `none` or render it like an effort that reasons.
+    #[default]
+    Auto,
+    /// Always this effort.
+    Fixed(ReasoningEffort),
 }
 
 /// The Decisions API read strategies the Rust frontend implements, named

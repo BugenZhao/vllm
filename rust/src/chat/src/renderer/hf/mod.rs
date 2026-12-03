@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use thiserror_ext::AsReport as _;
-use tracing::{info, trace, warn};
+use tracing::{debug, info, trace, warn};
 use vllm_text::Prompt;
 use vllm_text::backend::hf::{
     HfChatTemplate, HfSpecialTokens, HfTokenizerConfig, ResolvedModelFiles, load_tokenizer_config,
@@ -20,7 +20,8 @@ use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
 use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
 use crate::{
-    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
+    AssistantContentBlock, AssistantMessageExt, ChatTool, EffortValue, Error,
+    LoadModelBackendsOptions,
 };
 
 mod developer;
@@ -34,21 +35,23 @@ pub use template::{load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
 
-/// Extract the effective chat-template kwargs visible to the renderer from the request,
-/// using the provided defaults as the base.
+/// Extract the effective chat-template kwargs visible to the renderer from a
+/// request's kwargs and typed reasoning effort, using the provided defaults as
+/// the base.
 fn effective_template_kwargs(
     default_template_kwargs: &HashMap<String, JsonValue>,
-    request: &ChatRequest,
+    request_template_kwargs: &HashMap<String, JsonValue>,
+    reasoning_effort: Option<&EffortValue>,
 ) -> HashMap<String, JsonValue> {
     let mut kwargs = default_template_kwargs.clone();
-    kwargs.extend(request.chat_options.template_kwargs.clone());
+    kwargs.extend(request_template_kwargs.clone());
 
-    if let Some(reasoning_effort) = &request.chat_options.reasoning_effort {
+    if let Some(reasoning_effort) = reasoning_effort {
         kwargs.insert(
             "reasoning_effort".to_string(),
             serde_json::json!(reasoning_effort),
         );
-        if !request.chat_options.template_kwargs.contains_key("enable_thinking") {
+        if !request_template_kwargs.contains_key("enable_thinking") {
             kwargs.insert(
                 "enable_thinking".to_string(),
                 serde_json::json!(reasoning_effort.as_str() != Some("none")),
@@ -279,8 +282,11 @@ impl HfChatRenderer {
             "applying chat template"
         );
 
-        let effective_template_kwargs =
-            effective_template_kwargs(&self.default_template_kwargs, request);
+        let effective_template_kwargs = effective_template_kwargs(
+            &self.default_template_kwargs,
+            &request.chat_options.template_kwargs,
+            request.chat_options.reasoning_effort.as_ref(),
+        );
         let prompt = effective_template
             .apply(TemplateContext {
                 messages: &messages,
@@ -323,6 +329,48 @@ impl ChatRenderer for HfChatRenderer {
 
     fn renders_request_chat_template(&self) -> bool {
         true
+    }
+
+    /// Renders a one-message conversation through the model's default
+    /// template, which a request without tools renders with. Templates of
+    /// models that always reason may reject `none` or treat it like an
+    /// unknown effort, such as `max`.
+    fn effort_disables_reasoning(
+        &self,
+        effort: &EffortValue,
+        reasoning_efforts: &[EffortValue],
+    ) -> bool {
+        let Some(template) = &self.default_template else {
+            return false;
+        };
+        let messages = [ChatMessage::user("Hi")];
+        let messages =
+            to_template_messages(&messages, template.content_format_for(&messages), None)
+                .expect("a text message converts");
+        let render = |effort: &EffortValue| {
+            let kwargs = effective_template_kwargs(
+                &self.default_template_kwargs,
+                &HashMap::new(),
+                Some(effort),
+            );
+            template
+                .apply(TemplateContext {
+                    messages: &messages,
+                    add_generation_prompt: true,
+                    continue_final_message: false,
+                    tools: None,
+                    documents: None,
+                    template_kwargs: Some(&kwargs),
+                    special_tokens: self.special_tokens.as_ref(),
+                })
+                .ok()
+        };
+        let disables = render(effort).is_some_and(|disabled| {
+            (reasoning_efforts.iter())
+                .all(|effort| render(effort).is_none_or(|prompt| prompt != disabled))
+        });
+        debug!(%effort, disables, "probed whether the chat template turns reasoning off");
+        disables
     }
 }
 
@@ -1712,6 +1760,45 @@ mod tests {
         assert_eq!(render(&request), Prompt::Text("nested|True".to_string()));
         request.documents = Some(vec![[("title".to_string(), "top".to_string())].into()]);
         assert_eq!(render(&request), Prompt::Text("top|True".to_string()));
+    }
+
+    #[test]
+    fn none_effort_disables_reasoning_where_it_renders_apart_from_every_effort() {
+        let probe = |template: Option<&str>| {
+            HfChatRenderer::new(
+                template.map(str::to_owned),
+                HashMap::new(),
+                None,
+                ChatTemplateContentFormatOption::Auto,
+            )
+            .unwrap()
+            .effort_disables_reasoning(
+                &EffortValue::from("none"),
+                &["low", "medium", "high", "xhigh", "max"].map(EffortValue::from),
+            )
+        };
+        for (template, disables) in [
+            // Closes the reasoning block when `enable_thinking` is false.
+            (
+                "{{ messages[0].content }}{% if not enable_thinking %}<think></think>{% endif %}",
+                true,
+            ),
+            ("{{ reasoning_effort }}", true),
+            // Ignores reasoning controls, like a model that does not reason.
+            ("{{ messages[0].content }}", false),
+            // Renders every effort but `low` and `high` as `max` (GLM-5.3).
+            (
+                "{{ reasoning_effort if reasoning_effort in ['low', 'high'] else 'max' }}",
+                false,
+            ),
+            (
+                "{% if reasoning_effort == 'none' %}{{ raise_exception('no') }}{% endif %}{{ reasoning_effort }}",
+                false,
+            ),
+        ] {
+            assert_eq!(probe(Some(template)), disables, "{template}");
+        }
+        assert!(!probe(None));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use vllm_text::tokenizer::DynTokenizer;
 
 use super::prompt_writer::{PromptWriter, SpecialTokenizer};
 use super::{ChatRenderer, RenderedPrompt};
+use crate::EffortValue;
 use crate::error::Result;
 use crate::request::ChatRequest;
 
@@ -71,6 +72,12 @@ impl ChatRenderer for Glm5NextChatRenderer {
             media_order: Some(media_order),
             effective_template_kwargs: kwargs,
         })
+    }
+
+    /// The encoding has no mode without reasoning: it renders every effort
+    /// but `low` and `high`, `none` included, as `Max`.
+    fn effort_disables_reasoning(&self, _: &EffortValue, _: &[EffortValue]) -> bool {
+        false
     }
 }
 

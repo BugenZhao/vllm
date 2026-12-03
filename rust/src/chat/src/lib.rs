@@ -267,6 +267,29 @@ impl ChatRequestProcessor {
         self.backend.chat_renderer().render_completion_suffix(prompt, suffix)
     }
 
+    /// Whether a request with reasoning effort `effort` renders with reasoning
+    /// off: it renders, and differently from one with each of
+    /// `reasoning_efforts`. The efforts are rewritten as a request's typed
+    /// effort is, and rendered off the async workers.
+    pub async fn effort_disables_reasoning(
+        &self,
+        effort: &str,
+        reasoning_efforts: &[&str],
+    ) -> Result<bool> {
+        let map = |effort: &str| {
+            EffortValue::from(self.reasoning_effort_map.get(effort).map_or(effort, String::as_str))
+        };
+        let effort = map(effort);
+        let reasoning_efforts: Vec<_> =
+            reasoning_efforts.iter().map(|effort| map(effort)).collect();
+        let renderer = self.backend.chat_renderer();
+        tokio::task::spawn_blocking(move || {
+            renderer.effort_disables_reasoning(&effort, &reasoning_efforts)
+        })
+        .await
+        .map_err(|e| Error::ChatTemplate(format!("render task join error: {e}")))
+    }
+
     /// Render one request's chat template, without media, tokenization or
     /// validation. Rendering blocks, so call it off the async workers.
     pub fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
