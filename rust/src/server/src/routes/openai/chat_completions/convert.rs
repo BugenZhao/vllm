@@ -9,6 +9,7 @@ use vllm_chat::{
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint;
 
 use super::types::ChatCompletionRequest;
 use super::validate;
@@ -160,6 +161,26 @@ pub(super) fn prepare_chat_request(
         request.parallel_tool_calls.unwrap_or(true),
     )
     .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
+
+    // Like Python, a `json`, `regex` or `choice` constraint from
+    // `structured_outputs` does not go with a named function `tool_choice`,
+    // while one from `response_format` does. `allowed_tools`, which Python does
+    // not accept, is treated like its `auto` or `required` mode.
+    if is_named_tool_choice
+        && request.structured_outputs.is_some()
+        && structured_outputs.as_ref().is_some_and(|params| {
+            matches!(
+                params.constraint,
+                StructuredOutputConstraint::Json(_)
+                    | StructuredOutputConstraint::Regex(_)
+                    | StructuredOutputConstraint::Choice(_)
+            )
+        })
+    {
+        bail_invalid_request!(
+            "You can only either use constraints for structured outputs or tools, not both."
+        );
+    }
 
     #[expect(deprecated)]
     let max_tokens = request.max_completion_tokens.or(request.max_tokens);
@@ -816,6 +837,90 @@ mod tests {
                 .error
                 .message
                 .contains("grammar cannot be an empty string")
+        );
+    }
+
+    #[test]
+    fn prepare_chat_request_rejects_structured_outputs_with_named_tool_choice() {
+        let prepare = |extra: Value| {
+            let mut request = json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+            });
+            request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            prepare_chat_request(
+                serde_json::from_value(request).expect("parse request"),
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+            )
+        };
+        let named = json!({"type": "function", "function": {"name": "f"}});
+        let allowed_tools = |mode: &str| {
+            json!({
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": mode, "tools": [{"type": "function", "function": {"name": "f"}}]},
+            })
+        };
+
+        for constraint in [
+            json!({"choice": ["yes", "no"]}),
+            json!({"regex": "[0-9]+"}),
+            json!({"json": {"type": "object"}}),
+        ] {
+            let error = prepare(json!({"structured_outputs": constraint, "tool_choice": named}))
+                .expect_err("a constraint with a named tool should be rejected")
+                .to_error_response()
+                .error;
+            assert_eq!(
+                (error.message.as_str(), error.param.as_deref()),
+                (
+                    "You can only either use constraints for structured outputs or tools, not both.",
+                    None
+                ),
+                "{constraint}"
+            );
+            for tool_choice in [
+                json!("none"),
+                json!("auto"),
+                json!("required"),
+                allowed_tools("auto"),
+                allowed_tools("required"),
+            ] {
+                prepare(json!({"structured_outputs": constraint, "tool_choice": tool_choice}))
+                    .unwrap_or_else(|error| panic!("{constraint} with {tool_choice}: {error:?}"));
+            }
+        }
+
+        // Only `json`, `regex` and `choice` from `structured_outputs` count.
+        prepare(json!({"structured_outputs": {"grammar": "root ::= \"x\""}, "tool_choice": named}))
+            .expect("a grammar goes with a named tool");
+        prepare(json!({
+            "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}},
+            "tool_choice": named,
+        }))
+        .expect("response_format goes with a named tool");
+
+        // An invalid tool choice or constraint is reported first.
+        let error = prepare(json!({
+            "structured_outputs": {"choice": ["yes", "no"]},
+            "tool_choice": {"type": "function", "function": {"name": "g"}},
+        }))
+        .expect_err("an undeclared tool should be rejected")
+        .to_error_response()
+        .error;
+        assert_eq!(error.param.as_deref(), Some("tool_choice"), "{error:?}");
+        let error = prepare(json!({
+            "structured_outputs": {"regex": "[0-9]+", "choice": ["yes", "no"]},
+            "tool_choice": named,
+        }))
+        .expect_err("two constraints should be rejected")
+        .to_error_response()
+        .error;
+        assert_eq!(
+            error.param.as_deref(),
+            Some("structured_outputs"),
+            "{error:?}"
         );
     }
 
