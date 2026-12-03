@@ -35,7 +35,8 @@ The component is organized as a Cargo workspace with several crates, layered bot
 
 Standalone `vllm-rs serve` binds its HTTP TCP or Unix socket before starting
 the managed engine or waiting for external engines. A bind failure exits without
-starting a local engine. Listening begins only after startup completes.
+starting a local engine. Listening begins once the engines are connected and the
+model is loaded.
 `--headless` does not bind an HTTP socket.
 
 `vllm-rs` integrates into Python `vllm` as a Rust frontend subprocess.
