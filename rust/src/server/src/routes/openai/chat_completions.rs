@@ -317,13 +317,14 @@ async fn collect_chat_completion(
     }
 
     let text = message.text();
-    // Like Python, an empty reply is null only when a reasoning parser ran or
-    // tool calls were parsed out of it, and never when a tool call is forced.
+    // Like Python, the content is null only when the parsers moved all of a
+    // non-empty output into reasoning or tool calls, and never when a tool
+    // call is forced.
     let content = match &echo {
         Some(prefix) => Some(format!("{prefix}{text}")),
         None if text.is_empty()
             && !forces_tool_calls
-            && (count_reasoning_tokens || saw_tool_calls) =>
+            && (reasoning.is_some() || saw_tool_calls) =>
         {
             None
         }

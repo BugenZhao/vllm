@@ -11815,7 +11815,7 @@ async fn named_tool_choice_uses_stop_finish_reason() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn non_stream_chat_empty_content_matches_python() {
+async fn non_stream_chat_content_is_null_only_when_parsed_away() {
     let tools = json!([{
         "type": "function",
         "function": {
@@ -11839,6 +11839,13 @@ async fn non_stream_chat_empty_content_matches_python() {
             "empty reply, reasoning parser",
             FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
             empty_reply(),
+            json!({}),
+            json!(""),
+        ),
+        (
+            "reasoning only",
+            FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+            vec![(token_ids("<think>Done.</think>"), Some(EngineCoreFinishReason::Stop))],
             json!({}),
             json!(null),
         ),
