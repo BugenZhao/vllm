@@ -1565,10 +1565,12 @@ async fn unary_generate_missing_prompt_returns_invalid_argument() {
 #[serial]
 async fn rejected_remote_prefill_request_notifies_the_engine() {
     let (stub_tx, stub_rx) = tokio::sync::oneshot::channel();
+    let mut ready = default_ready_response();
+    ready.is_kv_consumer = true;
     let (inference_service, control_service, engine_health, _engine_task) =
         setup_grpc_service_with_engine_script(
             EngineId::from_engine_index(0),
-            default_ready_response(),
+            ready,
             Arc::new(FakeTextBackend::default()),
             None,
             move |dealer, _push| {

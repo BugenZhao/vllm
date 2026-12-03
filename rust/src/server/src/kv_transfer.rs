@@ -28,7 +28,9 @@ struct RemotePrefill {
 }
 
 impl RemotePrefillGuard {
-    /// Arm the guard if `kv_transfer_params` asks for a remote prefill.
+    /// Arm the guard if `kv_transfer_params` asks for a remote prefill and the
+    /// engine has a KV connector that consumes remote KV: only such a
+    /// connector pulls from, and releases, a remote prefill.
     pub(crate) fn arm(
         state: &Arc<AppState>,
         request_id: &str,
@@ -36,6 +38,7 @@ impl RemotePrefillGuard {
         kv_transfer_params: Option<&HashMap<String, Value>>,
     ) -> Self {
         let remote_prefill = kv_transfer_params
+            .filter(|_| state.llm().info().is_kv_consumer)
             .filter(|params| params.get("do_remote_prefill").and_then(Value::as_bool) == Some(true))
             .map(|params| RemotePrefill {
                 state: state.clone(),

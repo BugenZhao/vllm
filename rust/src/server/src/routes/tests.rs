@@ -1565,29 +1565,32 @@ fn remote_prefill_stub_summary(stub: &EngineCoreRequest) -> serde_json::Value {
     })
 }
 
-/// A P/D decode request rejected before submission still reaches the engine,
-/// as a stub the engine aborts on arrival, so that the KV connector frees the
-/// prefill blocks pinned on the remote prefill node. An accepted request, and
-/// a rejected one without `do_remote_prefill`, send none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[serial]
-async fn rejected_remote_prefill_requests_notify_the_engine() {
-    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+/// A router over a scripted engine that forwards every request it is added,
+/// answering the ones it does not abort on arrival.
+async fn remote_prefill_test_app(
+    is_kv_consumer: bool,
+) -> (
+    axum::Router,
+    tokio::sync::mpsc::UnboundedReceiver<EngineCoreRequest>,
+    MockEngineTask,
+    IpcNamespace,
+) {
+    let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel();
     let ipc = IpcNamespace::new().expect("create ipc namespace");
-    let _engine_task = MockEngineTask::new(spawn_mock_engine_task(
+    let mut ready = default_ready_response();
+    ready.is_kv_consumer = is_kv_consumer;
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task_with_ready(
         ipc.handshake_endpoint(),
         EngineId::from_engine_index(0),
+        ready,
         move |dealer, push| {
             boxed_test_future(async move {
-                // The accepted request, then one stub per rejected route.
-                let mut adds = 0;
-                while adds < 6 {
+                loop {
                     let message = recv_engine_message(dealer).await;
                     // Skip the aborts that release the stub streams.
                     if message[0].as_ref() != [0x00] {
                         continue;
                     }
-                    adds += 1;
                     let request = decode_add_request(&message);
                     if !request.abort_immediately {
                         let outputs = engine_outputs_for_request(
@@ -1596,7 +1599,9 @@ async fn rejected_remote_prefill_requests_notify_the_engine() {
                         );
                         send_outputs(push, outputs).await;
                     }
-                    requests_tx.send(request).expect("forward engine request");
+                    if requests_tx.send(request).is_err() {
+                        break;
+                    }
                 }
             })
         },
@@ -1613,13 +1618,24 @@ async fn rejected_remote_prefill_requests_notify_the_engine() {
     .expect("connect client");
     let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()))
         .with_served_model_name("test-model");
-    let mut app = build_router_with_gates(
+    let app = build_router_with_gates(
         Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
         RouteGates {
             scale_out: true,
             ..RouteGates::default()
         },
     );
+    (app, requests_rx, engine_task, ipc)
+}
+
+/// A P/D decode request rejected before submission still reaches the engine,
+/// as a stub the engine aborts on arrival, so that the KV connector frees the
+/// prefill blocks pinned on the remote prefill node. An accepted request, and
+/// a rejected one without `do_remote_prefill`, send none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn rejected_remote_prefill_requests_notify_the_engine() {
+    let (mut app, mut requests_rx, _engine_task, _ipc) = remote_prefill_test_app(true).await;
     let remote_prefill = json!({"do_remote_prefill": true, "remote_engine_id": "prefill-0"});
     let mut engine_requests = Vec::new();
     for (uri, mut body, model, kv_transfer_params, expected_status) in [
@@ -1782,6 +1798,47 @@ async fn rejected_remote_prefill_requests_notify_the_engine() {
         ]
     "#]]
     .assert_debug_eq(&engine_requests);
+}
+
+/// Only a KV consumer pulls, and releases, a remote prefill, so an engine
+/// without one gets no stub for a rejected decode request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn rejected_remote_prefill_requests_skip_engines_without_a_kv_consumer() {
+    let (mut app, mut requests_rx, _engine_task, _ipc) = remote_prefill_test_app(false).await;
+    for (model, expected_status) in [
+        ("missing", StatusCode::NOT_FOUND),
+        ("test-model", StatusCode::OK),
+    ] {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "kv_transfer_params": {"do_remote_prefill": true, "remote_engine_id": "prefill-0"},
+        });
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), expected_status, "{model}");
+        to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    }
+
+    // The rejected request's stub would have been spawned before the accepted
+    // request was sent; give it time to arrive.
+    let accepted = tokio::time::timeout(Duration::from_secs(10), requests_rx.recv())
+        .await
+        .expect("timed out waiting for an engine request")
+        .expect("engine request");
+    assert!(!accepted.abort_immediately);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(requests_rx.try_recv().is_err(), "unexpected engine request");
 }
 
 /// Like Python, `/inference/v1/abort_requests` parses its body as JSON
