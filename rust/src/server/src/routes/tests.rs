@@ -11863,6 +11863,19 @@ async fn non_stream_chat_empty_content_matches_python() {
             json!({"tools": tools, "tool_choice": "required"}),
             json!(""),
         ),
+        (
+            "required allowed_tools call",
+            "Qwen/Qwen3-0.6B",
+            weather_tool_call_output_specs(),
+            json!({"tools": tools, "tool_choice": {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [{"type": "function", "function": {"name": "get_weather"}}]
+                }
+            }}),
+            json!(""),
+        ),
     ];
 
     let mut mismatches = Vec::new();

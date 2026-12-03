@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 use itertools::Itertools as _;
 use vllm_chat::{
-    AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
+    AllowedToolsMode, AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart,
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
@@ -16,8 +16,8 @@ use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_requ
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::structured_outputs::convert_from_response_format;
 use crate::routes::openai::utils::types::{
-    ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject, ToolChoiceValue,
-    VllmXargs,
+    AllowedTools, ChatMessage, ContentPart, MessageContent, Tool, ToolChoice, ToolChoiceObject,
+    ToolChoiceValue, VllmXargs,
 };
 use crate::routes::openai::utils::{resolve_generation_prompt_truncation, resolve_n};
 use crate::utils::{
@@ -66,7 +66,8 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
-    /// Whether the request forces a tool call: `required` or a named function.
+    /// Whether the request forces a tool call: `required`, `allowed_tools` in
+    /// `required` mode, or a named function.
     pub forces_tool_calls: bool,
 }
 
@@ -132,7 +133,15 @@ pub(super) fn prepare_chat_request(
     let forces_tool_calls = is_named_tool_choice
         || matches!(
             &request.tool_choice,
-            Some(ToolChoice::Value(ToolChoiceValue::Required))
+            Some(
+                ToolChoice::Value(ToolChoiceValue::Required)
+                    | ToolChoice::Object(ToolChoiceObject::AllowedTools {
+                        allowed_tools: AllowedTools {
+                            mode: AllowedToolsMode::Required,
+                            ..
+                        },
+                    })
+            )
         );
 
     // Auto-enable prompt logprobs for non-streaming echo, matching Python vLLM's
