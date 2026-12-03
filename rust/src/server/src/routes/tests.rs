@@ -1581,7 +1581,7 @@ async fn rejected_remote_prefill_requests_notify_the_engine() {
             boxed_test_future(async move {
                 // The accepted request, then one stub per rejected route.
                 let mut adds = 0;
-                while adds < 5 {
+                while adds < 6 {
                     let message = recv_engine_message(dealer).await;
                     // Skip the aborts that release the stub streams.
                     if message[0].as_ref() != [0x00] {
@@ -1661,6 +1661,13 @@ async fn rejected_remote_prefill_requests_notify_the_engine() {
         (
             "/inference/v1/generate",
             json!({"token_ids": [104, 105], "sampling_params": {"max_tokens": 2}}),
+            "missing",
+            remote_prefill.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1/messages",
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}),
             "missing",
             remote_prefill.clone(),
             StatusCode::NOT_FOUND,
@@ -1746,6 +1753,20 @@ async fn rejected_remote_prefill_requests_notify_the_engine() {
             },
             Object {
                 "external_req_id": String("generate-tokens-/inference/v1/generate:missing"),
+                "abort_immediately": Bool(true),
+                "prompt_token_ids": Array [
+                    Number(0),
+                ],
+                "max_tokens": Number(1),
+                "watermarking": Bool(false),
+                "kv_transfer_params": Object {
+                    "do_remote_prefill": Bool(true),
+                    "remote_engine_id": String("prefill-0"),
+                },
+                "data_parallel_rank": Number(0),
+            },
+            Object {
+                "external_req_id": String("msg_/v1/messages:missing"),
                 "abort_immediately": Bool(true),
                 "prompt_token_ids": Array [
                     Number(0),
