@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,6 +15,9 @@ use super::config::{HfTokenizerConfig, load_tokenizer_config};
 use crate::error::{Error, Result};
 
 const HF_TOKEN_ENV: &str = "HF_TOKEN";
+/// Transformers' directory of a tokenizer's named chat templates besides
+/// `chat_template.jinja`.
+const ADDITIONAL_CHAT_TEMPLATES_DIR: &str = "additional_chat_templates";
 
 /// The tokenizer source selected for a model.
 #[derive(Debug, Clone)]
@@ -89,6 +92,11 @@ pub struct ResolvedModelFiles {
     /// Combined processor config, which may embed a `video_processor` section.
     pub processor_config_path: Option<PathBuf>,
     pub chat_template_path: Option<PathBuf>,
+    /// The tokenizer's own chat template files by template name, as
+    /// Transformers' tokenizer loads them: `chat_template.jinja` as `default`
+    /// and each `additional_chat_templates/<name>.jinja` as `<name>`. A
+    /// processor `chat_template.json` is not one of them.
+    pub tokenizer_chat_template_paths: BTreeMap<String, PathBuf>,
     pub config_path: Option<PathBuf>,
     /// Keep a patched config alive across clones and backend ownership.
     config_temp_path: Option<Arc<tempfile::TempPath>>,
@@ -147,24 +155,26 @@ impl ResolvedModelFiles {
         let model_files = SourceFiles::open(model, model_required, hf_token).await?;
         // Under `skip_tokenizer_init` no tokenizer-side file is read: not the
         // tokenizer, its config, or the chat template.
-        let (tokenizer, tokenizer_config_path, chat_template_path) = if *skip_tokenizer_init {
-            (None, None, None)
-        } else {
-            let tokenizer_files = match tokenizer {
-                Some(source) => {
-                    Some(SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?)
-                }
-                None => None,
+        let (tokenizer, tokenizer_config_path, chat_template_path, tokenizer_chat_template_paths) =
+            if *skip_tokenizer_init {
+                (None, None, None, BTreeMap::new())
+            } else {
+                let tokenizer_files = match tokenizer {
+                    Some(source) => {
+                        Some(SourceFiles::open(source, RequiredFile::Tokenizer, hf_token).await?)
+                    }
+                    None => None,
+                };
+                let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
+                let tokenizer_config_path = tokenizer_files.get("tokenizer_config.json").await?;
+                let tokenizer_config = load_tokenizer_config(tokenizer_config_path.as_deref())?;
+                (
+                    Some(tokenizer_files.tokenizer(&tokenizer_config).await?),
+                    tokenizer_config_path,
+                    tokenizer_files.chat_template().await?,
+                    tokenizer_files.tokenizer_chat_templates().await?,
+                )
             };
-            let tokenizer_files = tokenizer_files.as_ref().unwrap_or(&model_files);
-            let tokenizer_config_path = tokenizer_files.get("tokenizer_config.json").await?;
-            let tokenizer_config = load_tokenizer_config(tokenizer_config_path.as_deref())?;
-            (
-                Some(tokenizer_files.tokenizer(&tokenizer_config).await?),
-                tokenizer_config_path,
-                tokenizer_files.chat_template().await?,
-            )
-        };
         let config_files = match hf_config {
             Some(source) => Some(SourceFiles::open(source, RequiredFile::Config, hf_token).await?),
             None => None,
@@ -192,6 +202,7 @@ impl ResolvedModelFiles {
                 .await?,
             processor_config_path: model_files.get("processor_config.json").await?,
             chat_template_path,
+            tokenizer_chat_template_paths,
             config_path,
             config_temp_path: None,
         })
@@ -387,6 +398,39 @@ impl SourceFiles {
             },
         }
     }
+
+    /// Find the tokenizer's own chat template files by template name, see
+    /// [`ResolvedModelFiles::tokenizer_chat_template_paths`]. A named file
+    /// called `default` replaces `chat_template.jinja`, as in Transformers.
+    async fn tokenizer_chat_templates(&self) -> Result<BTreeMap<String, PathBuf>> {
+        let additional = match self {
+            Self::Dir(dir) => std::fs::read_dir(dir.join(ADDITIONAL_CHAT_TEMPLATES_DIR))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .map(|name| format!("{ADDITIONAL_CHAT_TEMPLATES_DIR}/{name}"))
+                .collect(),
+            Self::Remote { siblings, .. } => siblings
+                .iter()
+                .filter(|filename| filename.starts_with(ADDITIONAL_CHAT_TEMPLATES_DIR))
+                .cloned()
+                .collect::<Vec<_>>(),
+        };
+        let additional = additional.iter().filter_map(|filename| {
+            additional_chat_template_name(filename).map(|name| (name, filename.as_str()))
+        });
+
+        let mut templates = BTreeMap::new();
+        for (name, filename) in
+            std::iter::once(("default", "chat_template.jinja")).chain(additional)
+        {
+            if let Some(path) = self.get(filename).await? {
+                templates.insert(name.to_owned(), path);
+            }
+        }
+        Ok(templates)
+    }
 }
 
 /// Locate the cached snapshot directory of `repo` at its revision.
@@ -516,6 +560,17 @@ fn remote_chat_template_name(siblings: &BTreeSet<String>) -> Option<&str> {
         })
 }
 
+/// The template name of `filename` if it is an
+/// `additional_chat_templates/<name>.jinja` file, which Transformers lists
+/// without descending into subdirectories.
+fn additional_chat_template_name(filename: &str) -> Option<&str> {
+    let name = filename
+        .strip_prefix(ADDITIONAL_CHAT_TEMPLATES_DIR)?
+        .strip_prefix('/')?
+        .strip_suffix(".jinja")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
 /// Chat templates are sometimes stored as dedicated .jinja files rather than as
 /// a fixed-name config entry, so we scan the cached model dir.
 fn discover_chat_template_in_dir(dir: &std::path::Path) -> Option<PathBuf> {
@@ -571,6 +626,68 @@ mod tests {
             siblings.insert(name.to_string());
             assert_eq!(super::remote_chat_template_name(&siblings), Some(name));
         }
+    }
+
+    #[test]
+    fn additional_chat_templates_are_direct_jinja_children_of_their_dir() {
+        let names = [
+            "additional_chat_templates/tool_use.jinja",
+            "additional_chat_templates/README.md",
+            "additional_chat_templates/nested/inner.jinja",
+            "additional_chat_templates.jinja",
+            "audio_tokenizer/additional_chat_templates/audio.jinja",
+            "chat_template.jinja",
+        ]
+        .map(super::additional_chat_template_name);
+        assert_eq!(names, [Some("tool_use"), None, None, None, None, None]);
+    }
+
+    #[tokio::test]
+    async fn tokenizer_chat_templates_are_named_files_of_the_tokenizer_source() {
+        let dirs = ["model", "tokenizer"].map(|_| tempdir().unwrap());
+        for dir in &dirs {
+            fs::create_dir_all(dir.path().join("additional_chat_templates/nested")).unwrap();
+            for file in [
+                "tokenizer.json",
+                "config.json",
+                "chat_template.json",
+                "chat_template.jinja",
+                "additional_chat_templates/tool_use.jinja",
+                "additional_chat_templates/rag.jinja",
+                "additional_chat_templates/README.md",
+                "additional_chat_templates/nested/inner.jinja",
+            ] {
+                fs::write(dir.path().join(file), "{}").unwrap();
+            }
+        }
+        let [model, tokenizer] = &dirs;
+
+        let files = ResolvedModelFiles::from_sources(&ModelFileSources {
+            model: source(model.path(), None),
+            tokenizer: Some(source(tokenizer.path(), None)),
+            hf_config: None,
+            skip_tokenizer_init: false,
+            hf_token: None,
+        })
+        .await
+        .unwrap();
+
+        let templates = files
+            .tokenizer_chat_template_paths
+            .iter()
+            .map(|(name, path)| {
+                format!(
+                    "{name}: {}\n",
+                    path.strip_prefix(tokenizer.path()).unwrap().display()
+                )
+            })
+            .collect::<String>();
+        expect_test::expect![[r#"
+            default: chat_template.jinja
+            rag: additional_chat_templates/rag.jinja
+            tool_use: additional_chat_templates/tool_use.jinja
+        "#]]
+        .assert_eq(&templates);
     }
 
     #[tokio::test]

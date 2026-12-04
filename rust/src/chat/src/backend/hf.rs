@@ -288,6 +288,16 @@ mod tests {
         config_json: &str,
         tokenizer_config_json: &str,
     ) -> vllm_text::backend::hf::ResolvedModelFiles {
+        resolved_files_with(config_json, tokenizer_config_json, &[])
+    }
+
+    /// Resolve a model directory that also holds `extra_files`, given as
+    /// relative path and content.
+    fn resolved_files_with(
+        config_json: &str,
+        tokenizer_config_json: &str,
+        extra_files: &[(&str, &str)],
+    ) -> vllm_text::backend::hf::ResolvedModelFiles {
         let dir = tempdir().unwrap();
         let root = dir.keep();
         let config_path = root.join("config.json");
@@ -296,6 +306,11 @@ mod tests {
         write_json(&tokenizer_config_path, tokenizer_config_json);
 
         write_json(&root.join("tokenizer.json"), "{}");
+        for (path, content) in extra_files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            write_json(&path, content);
+        }
         futures::executor::block_on(vllm_text::backend::hf::ResolvedModelFiles::new(
             root.to_str().unwrap(),
             None,
@@ -444,39 +459,66 @@ mod tests {
         assert_eq!(prompt, "hello");
     }
 
+    /// Which template each kind of request renders, by the tokenizer's
+    /// template sources, as Transformers builds its template dict and vLLM's
+    /// `resolve_chat_template` picks from it.
     #[test]
-    fn hf_renderer_selects_named_tokenizer_config_templates_like_transformers() {
-        let config = r#"{"model_type":"llama"}"#;
-        let named_templates = r#"{"chat_template":[
-            {"name":"default","template":"default:{{ messages[0].content }}"},
-            {"name":"tool_use","template":"tool_use:{{ tools[0].function.name }}"}
+    fn hf_renderer_selects_tokenizer_templates_by_name_like_transformers() {
+        const NAMED_CONFIG: &str = r#"{"chat_template":[
+            {"name":"default","template":"default-config:{{ messages[0].content }}"},
+            {"name":"tool_use","template":"tool_use-config:{{ messages[0].content }}{% if tools %}:{{ tools[0].function.name }}{% endif %}"},
+            {"name":"rag","template":"rag-config:{{ messages[0].content }}"}
         ]}"#;
-        let load = |files, chat_template: Option<&str>| {
-            HfChatBackend::from_resolved_model_files(
-                files,
-                "test-model".to_string(),
-                LoadModelBackendsOptions {
-                    chat_template: chat_template.map(str::to_owned),
-                    ..Default::default()
-                },
-                test_tokenizer(),
-            )
-            .unwrap()
-        };
-
-        let tokenizer_config_only = load(resolved_files(config, named_templates), None);
-        // A configured or dedicated template replaces every named template,
-        // `tool_use` included.
-        let configured = load(
-            resolved_files(config, named_templates),
-            Some("configured:{{ messages[0].content }}"),
+        const SINGLE_CONFIG: &str =
+            r#"{"chat_template":"single-config:{{ messages[0].content }}"}"#;
+        const JINJA: (&str, &str) = (
+            "chat_template.jinja",
+            "default-file:{{ messages[0].content }}",
         );
-        let mut files = resolved_files(config, named_templates);
-        let dedicated_path =
-            files.config_path.as_ref().unwrap().with_file_name("chat_template.jinja");
-        std::fs::write(&dedicated_path, "dedicated:{{ messages[0].content }}").unwrap();
-        files.chat_template_path = Some(dedicated_path);
-        let dedicated = load(files, None);
+        const EMPTY_RAG_JINJA: (&str, &str) = ("additional_chat_templates/rag.jinja", "");
+        const TOOL_USE_JINJA: (&str, &str) = (
+            "additional_chat_templates/tool_use.jinja",
+            "tool_use-file:{{ messages[0].content }}{% if tools %}:{{ tools[0].function.name }}{% endif %}",
+        );
+        const PROCESSOR_JSON: (&str, &str) = (
+            "chat_template.json",
+            r#"{"chat_template":"processor:{{ messages[0].content }}"}"#,
+        );
+        let cases = [
+            ("config list", NAMED_CONFIG, vec![], None),
+            (
+                "config list, --chat-template",
+                NAMED_CONFIG,
+                vec![],
+                Some("configured:{{ messages[0].content }}"),
+            ),
+            ("config single", SINGLE_CONFIG, vec![], None),
+            ("config list, lone jinja", NAMED_CONFIG, vec![JINJA], None),
+            (
+                "config list, jinja + additional",
+                NAMED_CONFIG,
+                vec![JINJA, TOOL_USE_JINJA],
+                None,
+            ),
+            (
+                "config list, jinja + empty additional",
+                NAMED_CONFIG,
+                vec![JINJA, EMPTY_RAG_JINJA],
+                None,
+            ),
+            (
+                "config list, processor json",
+                NAMED_CONFIG,
+                vec![PROCESSOR_JSON],
+                None,
+            ),
+            (
+                "config list, processor json + jinja",
+                NAMED_CONFIG,
+                vec![PROCESSOR_JSON, JINJA],
+                None,
+            ),
+        ];
 
         let request = request_with_user_text("hello");
         let mut with_tools = request.clone();
@@ -493,21 +535,49 @@ mod tests {
             true,
         )
         .unwrap();
-        let rendered = [tokenizer_config_only, configured, dedicated].map(|backend| {
-            [&request, &with_tools].map(|request| {
-                backend.chat_renderer().render(request).unwrap().prompt.into_text().unwrap()
-            })
-        });
+        let named = |name: &str| {
+            let mut request = request.clone();
+            request.chat_options.chat_template = Some(name.to_string());
+            request
+        };
+        let requests = [request.clone(), with_tools, named("tool_use"), named("rag")];
 
-        assert_eq!(
-            rendered,
-            [
-                ["default:hello", "tool_use:lookup"],
-                ["configured:hello", "configured:hello"],
-                ["dedicated:hello", "dedicated:hello"],
-            ]
-            .map(|row| row.map(str::to_owned))
-        );
+        let rendered = cases
+            .map(|(case, tokenizer_config, extra_files, chat_template)| {
+                let backend = HfChatBackend::from_resolved_model_files(
+                    resolved_files_with(
+                        r#"{"model_type":"llama"}"#,
+                        tokenizer_config,
+                        &extra_files,
+                    ),
+                    "test-model".to_string(),
+                    LoadModelBackendsOptions {
+                        chat_template: chat_template.map(str::to_owned),
+                        trust_request_chat_template: true,
+                        ..Default::default()
+                    },
+                    test_tokenizer(),
+                )
+                .unwrap();
+                let prompts = requests.each_ref().map(|request| {
+                    backend.chat_renderer().render(request).unwrap().prompt.into_text().unwrap()
+                });
+                format!("{case}: {prompts:?}\n")
+            })
+            .concat();
+        // Columns: no tools | tools | request `chat_template: "tool_use"` |
+        // request `chat_template: "rag"`. A name the tokenizer does not define
+        // renders as literal Jinja.
+        expect_test::expect![[r#"
+            config list: ["default-config:hello", "tool_use-config:hello:lookup", "tool_use-config:hello", "rag-config:hello"]
+            config list, --chat-template: ["configured:hello", "configured:hello", "tool_use-config:hello", "rag-config:hello"]
+            config single: ["single-config:hello", "single-config:hello", "tool_use", "rag"]
+            config list, lone jinja: ["default-file:hello", "default-file:hello", "tool_use", "rag"]
+            config list, jinja + additional: ["default-file:hello", "tool_use-file:hello:lookup", "tool_use-file:hello", "rag"]
+            config list, jinja + empty additional: ["default-file:hello", "default-file:hello", "tool_use", ""]
+            config list, processor json: ["processor:hello", "tool_use-config:hello:lookup", "tool_use-config:hello", "rag-config:hello"]
+            config list, processor json + jinja: ["processor:hello", "default-file:hello", "tool_use", "rag"]
+        "#]].assert_eq(&rendered);
     }
 
     #[test]

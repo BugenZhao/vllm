@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -59,10 +59,17 @@ impl HfChatTemplate {
         }
     }
 
-    /// The template Transformers prefers when tools are passed: the one named
-    /// `tool_use`, if any.
-    pub fn tool_use_template(&self) -> Option<&str> {
-        self.named("tool_use")
+    /// Every named template by name; empty for a single template.
+    /// Transformers collects the list into a dict, so a later entry wins over
+    /// an earlier one with the same name.
+    pub fn named_templates(&self) -> HashMap<String, String> {
+        match self {
+            Self::Single(_) => HashMap::new(),
+            Self::Named(templates) => templates
+                .iter()
+                .map(|template| (template.name.clone(), template.template.clone()))
+                .collect(),
+        }
     }
 
     /// Look up a named template. Transformers collects the list into a dict,
@@ -455,7 +462,7 @@ mod tests {
             let template = config.chat_template.unwrap();
             (
                 template.default_template().map(str::to_owned),
-                template.tool_use_template().map(str::to_owned),
+                template.named_templates().remove("tool_use"),
             )
         });
         assert_eq!(

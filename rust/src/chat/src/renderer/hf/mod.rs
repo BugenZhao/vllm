@@ -74,9 +74,13 @@ pub struct MultimodalRenderInfo {
 /// state.
 pub struct HfChatRenderer {
     default_template: Option<CompiledChatTemplate>,
-    /// The model's template for requests with tools, from a list-form
-    /// `chat_template` entry named `tool_use`; falls back to the default.
+    /// The model's template for requests with tools: the tokenizer's template
+    /// named `tool_use`, or its default in place of a processor template;
+    /// falls back to the default.
     tool_use_template: Option<CompiledChatTemplate>,
+    /// The tokenizer's named templates, which a request `chat_template` may
+    /// name instead of passing Jinja.
+    named_templates: HashMap<String, String>,
     default_template_kwargs: HashMap<String, JsonValue>,
     content_format: ContentFormatOption,
     special_tokens: Option<HfSpecialTokens>,
@@ -102,6 +106,7 @@ impl HfChatRenderer {
         let mut renderer = Self {
             default_template: None,
             tool_use_template: None,
+            named_templates: HashMap::new(),
             default_template_kwargs,
             content_format,
             special_tokens,
@@ -123,6 +128,13 @@ impl HfChatRenderer {
         self.tool_use_template =
             template.map(|template| self.compile_template(template, None)).transpose()?;
         Ok(self)
+    }
+
+    /// Let a request `chat_template` name one of the tokenizer's templates, as
+    /// Transformers' `get_chat_template` resolves it.
+    pub fn with_named_templates(mut self, named_templates: HashMap<String, String>) -> Self {
+        self.named_templates = named_templates;
+        self
     }
 
     /// Compile `template` with this renderer's content format, limiting each
@@ -167,12 +179,12 @@ impl HfChatRenderer {
             .as_ref()
             .and_then(HfChatTemplate::default_template)
             .map(str::to_owned);
-        // A configured template or a dedicated template file replaces every
-        // tokenizer_config template, `tool_use` included.
-        let mut tool_use_template = chat_template
-            .as_ref()
-            .and_then(HfChatTemplate::tool_use_template)
-            .map(str::to_owned);
+        let TokenizerTemplates {
+            default: tokenizer_default,
+            named: named_templates,
+        } = TokenizerTemplates::load(files, chat_template.as_ref())?;
+        // A configured template replaces the `tool_use` selection.
+        let mut tool_use_template = named_templates.get("tool_use").cloned();
         let special_tokens = (!special_tokens.is_empty()).then_some(special_tokens);
 
         if let Some(configured_template) = options.chat_template.as_deref() {
@@ -194,7 +206,12 @@ impl HfChatRenderer {
                     "loaded dedicated chat template file, overriding tokenizer_config chat_template"
                 );
                 template = file_template;
-                tool_use_template = None;
+                // Python renders a processor `chat_template.json` only without
+                // tools; with tools, the tokenizer's own default.
+                if chat_template_path.extension().is_some_and(|ext| ext == "json") {
+                    tool_use_template =
+                        tool_use_template.or(tokenizer_default.filter(|t| !t.trim().is_empty()));
+                }
             } else {
                 warn!(
                     path = %chat_template_path.display(),
@@ -210,6 +227,7 @@ impl HfChatRenderer {
             options.chat_template_content_format,
         )?
         .with_tool_use_template(tool_use_template)?
+        .with_named_templates(named_templates)
         .with_multimodal(multimodal)
         .with_trust_request_chat_template(options.trust_request_chat_template))
     }
@@ -219,22 +237,29 @@ impl HfChatRenderer {
     ///
     /// If the request carries a per-request `chat_template` override, a
     /// temporary template is compiled from that string and used instead of
-    /// the model's default. Overrides are refused unless request templates
-    /// are trusted, and render under a fuel budget; the model's default
-    /// template has none, as in the Python frontend. Without an override, a
-    /// request with tools uses the model's `tool_use` template if it has one,
-    /// as Transformers' `get_chat_template` does.
+    /// the model's default; an override that names one of the tokenizer's
+    /// templates uses that template. Overrides are refused unless request
+    /// templates are trusted, and request-supplied Jinja renders under a fuel
+    /// budget; the model's templates have none, as in the Python frontend.
+    /// Without an override, a request with tools uses the model's `tool_use`
+    /// template if it has one, as Transformers' `get_chat_template` does.
     fn apply_chat_template(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
         if request.chat_options.chat_template.is_some() && !self.trust_request_chat_template {
             return Err(Error::UntrustedRequestChatTemplate);
         }
+        // A broken named template is the model's error; broken request Jinja
+        // is the client's.
         let override_template = request
             .chat_options
             .chat_template
             .as_ref()
-            .map(|template| self.compile_template(template.clone(), self.request_template_fuel))
-            .transpose()
-            .map_err(request_template_error)?;
+            .map(|template| match self.named_templates.get(template) {
+                Some(named) => self.compile_template(named.clone(), None),
+                None => self
+                    .compile_template(template.clone(), self.request_template_fuel)
+                    .map_err(request_template_error),
+            })
+            .transpose()?;
         let model_template = if request.tools().is_empty() {
             None
         } else {
@@ -323,6 +348,40 @@ impl ChatRenderer for HfChatRenderer {
 
     fn renders_request_chat_template(&self) -> bool {
         true
+    }
+}
+
+/// The tokenizer's chat templates as Transformers' `tokenizer.chat_template`
+/// holds them: from its own template files when it has any, otherwise from
+/// `tokenizer_config.json`.
+struct TokenizerTemplates {
+    default: Option<String>,
+    /// The templates a request may select by name; empty for a single template.
+    named: HashMap<String, String>,
+}
+
+impl TokenizerTemplates {
+    fn load(files: &ResolvedModelFiles, config_template: Option<&HfChatTemplate>) -> Result<Self> {
+        if files.tokenizer_chat_template_paths.is_empty() {
+            return Ok(Self {
+                default: config_template
+                    .and_then(HfChatTemplate::default_template)
+                    .map(str::to_owned),
+                named: config_template.map(HfChatTemplate::named_templates).unwrap_or_default(),
+            });
+        }
+        let mut named = HashMap::new();
+        for (name, path) in &files.tokenizer_chat_template_paths {
+            let template = load_chat_template(path)
+                .map_err(|error| Error::ChatTemplate(error.to_report_string()))?;
+            named.insert(name.clone(), template.unwrap_or_default());
+        }
+        let default = named.get("default").cloned();
+        // A lone `default` file is a single template.
+        if named.len() == 1 && default.is_some() {
+            named.clear();
+        }
+        Ok(Self { default, named })
     }
 }
 
@@ -1513,7 +1572,8 @@ mod tests {
 
     /// A request template that does not compile is the request's error, as
     /// Python answers a Jinja `TemplateError` with 400; the same template as
-    /// the model's own fails the renderer at load instead.
+    /// the model's own fails the renderer at load instead, or the request
+    /// that names it with the model's error.
     #[test]
     fn malformed_request_template_is_a_request_error() {
         let mut request = sample_request(vec![ChatMessage::text(ChatRole::User, "hi")]);
@@ -1529,6 +1589,15 @@ mod tests {
         let error = render(Some("{% if %}"), &sample_request(vec![])).unwrap_err();
         assert!(matches!(error, Error::ChatTemplate(_)));
         assert_eq!(error.kind(), ErrorKind::Internal);
+
+        request.chat_options.chat_template = Some("broken".to_string());
+        let error = HfChatRenderer::new(None, HashMap::new(), None, Default::default())
+            .unwrap()
+            .with_named_templates(HashMap::from([("broken".into(), "{% if %}".into())]))
+            .with_trust_request_chat_template(true)
+            .render(&request)
+            .unwrap_err();
+        assert!(matches!(error, Error::ChatTemplate(_)));
     }
 
     /// A template that fails while rendering is the request's error without
