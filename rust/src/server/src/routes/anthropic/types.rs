@@ -88,7 +88,7 @@ pub(super) enum ContextEdit {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum InputMessage {
-    System { content: TextContent },
+    System { content: SystemContent },
     User { content: UserContent },
     Assistant { content: AssistantContent },
 }
@@ -108,6 +108,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Content<T> {
 }
 
 pub(super) type TextContent = Content<TextBlock>;
+pub(super) type SystemContent = Content<SystemBlock>;
 pub(super) type UserContent = Content<UserInputBlock>;
 pub(super) type AssistantContent = Content<AssistantInputBlock>;
 pub(super) type ToolResultContent = Content<ToolResultBlock>;
@@ -120,6 +121,42 @@ pub(super) enum TextBlock {
         #[expect(dead_code, reason = "Prefix caching is automatic")]
         cache_control: Option<IgnoredAny>,
     },
+}
+
+/// A block of a `role: "system"` message, the only place tools may change mid-conversation.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum SystemBlock {
+    Text {
+        text: String,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
+    ToolAddition {
+        tool: ToolAddition,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
+    ToolRemoval {
+        tool: ToolRemoval,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
+}
+
+/// The tool a `tool_addition` block offers: a declared tool by name, or a new definition.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ToolAddition {
+    ToolReference { name: String },
+    ToolDefinition { definition: ClientTool },
+}
+
+/// The tool a `tool_removal` block withdraws, always by name.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ToolRemoval {
+    ToolReference { name: String },
 }
 
 #[derive(Debug, Deserialize)]
