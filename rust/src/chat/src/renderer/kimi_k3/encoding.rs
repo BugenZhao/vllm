@@ -419,9 +419,7 @@ fn write_assistant_message(
     // In non-thinking mode the channel is dropped entirely.
     if thinking {
         write_open_tag(out, "think", &[])?;
-        if !reasoning.is_empty() {
-            out.ordinary(&reasoning)?;
-        }
+        out.ordinary(&reasoning)?;
         write_close_tag(out, "think")?;
     }
 
@@ -598,9 +596,6 @@ fn parse_arguments_object(arguments: &str) -> Option<Vec<XtmlArgument<'_>>> {
         return Some(args);
     }
     loop {
-        if !rest.starts_with('"') {
-            return None;
-        }
         let (key, after_key) = next_argument_value::<String>(rest)?;
         rest = after_key.trim_start_matches(WHITESPACE).strip_prefix(':')?;
         let (value, after_value) = next_argument_value::<&RawValue>(rest)?;
