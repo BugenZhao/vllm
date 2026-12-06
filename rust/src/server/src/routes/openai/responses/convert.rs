@@ -139,6 +139,8 @@ pub(crate) fn prepare_responses_request(
         kv_transfer_params,
         ec_transfer_params,
         vllm_xargs,
+        mm_payload: _,
+        return_mm_kwargs: _,
     } = request;
 
     let response_model = lora_resolution.response_model();

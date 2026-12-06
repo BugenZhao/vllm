@@ -1613,3 +1613,17 @@ async fn responses_render_carries_request_fields() {
         "{json}"
     );
 }
+
+/// A malformed field on Responses render names its location, as on
+/// `/v1/responses`.
+#[tokio::test]
+async fn responses_render_names_malformed_field() {
+    let (status, json) = post_json(
+        &mut test_render_app(),
+        "/v1/responses/render",
+        json!({"model": "render-model", "input": "hi", "max_output_tokens": "bad"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "body.max_output_tokens");
+}

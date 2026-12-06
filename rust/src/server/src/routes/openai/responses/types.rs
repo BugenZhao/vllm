@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use crate::routes::inference::generate::MmPayload;
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
     Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
@@ -390,6 +391,14 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub ec_transfer_params: Option<HashMap<String, Value>>,
     pub vllm_xargs: Option<VllmXargs>,
+    /// Which multimodal payload Responses render returns. `/v1/responses`
+    /// ignores it.
+    #[serde(default)]
+    pub mm_payload: Option<MmPayload>,
+    /// Deprecated alias: `false` is the same as `mm_payload: "none"`. Ignored
+    /// when `mm_payload` is set.
+    #[serde(default)]
+    pub return_mm_kwargs: Option<bool>,
 }
 
 /// One typed input/output item of [`ResponsesInput::Items`].
