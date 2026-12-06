@@ -25,6 +25,11 @@
           "function": {"name": "lookup", "arguments": ""}
         },
         {
+          "id": "call-complete",
+          "type": "function",
+          "function": {"name": "lookup", "arguments": "{\"n\": 1e2, \"n\": 1.50, \"nested\": {\"b\": 2,  \"a\": [1,2]}}"}
+        },
+        {
           "id": "call-malformed",
           "type": "function",
           "function": {"name": "lookup", "arguments": "  {\"x\":  "}
