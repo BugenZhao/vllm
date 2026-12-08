@@ -316,6 +316,16 @@ pub(crate) async fn render_messages<S: RenderContext>(
     )?))
 }
 
+/// A Responses request plus the render options Python's Responses request also
+/// carries.
+#[derive(Deserialize)]
+pub(crate) struct ResponsesRenderRequest {
+    #[serde(flatten)]
+    request: ResponsesRequest,
+    mm_payload: Option<MmPayload>,
+    return_mm_kwargs: Option<bool>,
+}
+
 /// `/v1/responses/render` on both the render-only server and, with
 /// `--enable-scale-out`, the engine-backed server. The body is lowered by the
 /// `/v1/responses` route's own conversion, so the tokens are the ones that
@@ -325,10 +335,13 @@ pub(crate) async fn render_messages<S: RenderContext>(
 pub(crate) async fn render_responses<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    body: Result<Json<ResponsesRequest>, JsonRejection>,
+    body: Result<Json<ResponsesRenderRequest>, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let Json(request) = body?;
-    let mm_payload = resolve_mm_payload(request.mm_payload, request.return_mm_kwargs);
+    let Json(ResponsesRenderRequest {
+        request,
+        mm_payload,
+        return_mm_kwargs,
+    }) = body?;
     if request.previous_response_id.is_some() {
         bail_invalid_request!(
             param = "previous_response_id",
@@ -362,7 +375,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         stream,
         None,
         None,
-        mm_payload,
+        resolve_mm_payload(mm_payload, return_mm_kwargs),
     )?))
 }
 
