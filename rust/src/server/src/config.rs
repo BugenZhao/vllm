@@ -343,7 +343,20 @@ impl RequestHeadLimits {
     /// The smallest `max_size` hyper accepts: the read buffer it starts with.
     const MIN_MAX_SIZE: usize = 8192;
 
+    /// A safe bound on the headers hyper parses. It reserves the parsed count
+    /// in a `HeaderMap` and appends infallibly; colliding names make the map
+    /// grow, which panics past its largest table (32768 slots), unless under a
+    /// fifth of that table is used, where it rehashes instead.
+    const MAX_MAX_HEADERS: usize = 6553;
+
     fn validate(&self) -> Result<()> {
+        if self.max_headers > Self::MAX_MAX_HEADERS {
+            bail!(
+                "--h11-max-header-count must be at most {} in Rust frontend, got {}",
+                Self::MAX_MAX_HEADERS,
+                self.max_headers
+            );
+        }
         if self.max_size < Self::MIN_MAX_SIZE {
             bail!(
                 "--h11-max-incomplete-event-size must be at least {} in Rust frontend, got {}",
@@ -725,5 +738,25 @@ mod lora_module_path_tests {
         assert!("org/a".parse::<LoraModulePath>().is_err());
         assert!(r#"{"name": "a"}"#.parse::<LoraModulePath>().is_err());
         assert!(r#"[{"name": "a", "path": "org/a"}]"#.parse::<LoraModulePath>().is_err());
+    }
+}
+
+#[cfg(test)]
+mod request_head_limits_tests {
+    use super::RequestHeadLimits;
+
+    /// A header count hyper could panic on fails startup instead.
+    #[test]
+    fn header_count_is_capped() {
+        let limits = |max_headers| RequestHeadLimits {
+            max_headers,
+            ..RequestHeadLimits::default()
+        };
+        limits(6553).validate().unwrap();
+        let err = limits(6554).validate().unwrap_err().to_string();
+        assert!(
+            err.contains("--h11-max-header-count must be at most 6553"),
+            "{err}"
+        );
     }
 }
