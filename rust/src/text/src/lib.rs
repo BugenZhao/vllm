@@ -110,30 +110,32 @@ impl TextRequestProcessor {
         self.max_model_len
     }
 
-    /// Reject, or truncate, prompt text that cannot fit the context even at
-    /// the tokenizer's densest packing, before encoding it.
+    /// Reject, or truncate, prompt text that cannot fit `max_input_tokens`
+    /// even at the tokenizer's densest packing, before encoding it.
     ///
     /// The longest vocabulary token bounds how many bytes of text one token
-    /// can cover, so text longer than `max_model_len * max_token_len` bytes
-    /// cannot fit even with no output tokens. Python's
-    /// `TokenizeParams._text_len_check`; without it, an oversized prompt is
-    /// tokenized in full only to be rejected for its token count.
+    /// can cover, so text longer than `max_input_tokens * max_token_len`
+    /// bytes is taken not to fit even with no output tokens. Like Python's
+    /// `TokenizeParams._text_len_check`, this bounds tokenization work rather
+    /// than counting exactly: text the tokenizer strips or normalizes away is
+    /// not discounted. Without it, an oversized prompt is tokenized in full
+    /// only to be rejected for its token count.
     fn bound_prompt_text(
-        &self,
         text: &mut String,
+        max_input_tokens: u32,
         prompt_truncation: Option<PromptTruncation>,
         tokenizer: &dyn Tokenizer,
     ) -> Result<()> {
         let Some(max_token_len) = tokenizer.max_token_len() else {
             return Ok(());
         };
-        let max_text_len = (self.max_model_len as usize).saturating_mul(max_token_len.get());
+        let max_text_len = (max_input_tokens as usize).saturating_mul(max_token_len.get());
         if text.len() <= max_text_len {
             return Ok(());
         }
         let Some(prompt_truncation) = prompt_truncation else {
             return Err(Error::PromptTextTooLong {
-                max_model_len: self.max_model_len,
+                max_model_len: max_input_tokens,
                 text_len: text.len(),
                 max_text_len,
             });
@@ -147,11 +149,19 @@ impl TextRequestProcessor {
         prompt: Prompt,
         add_special_tokens: bool,
         prompt_truncation: Option<PromptTruncation>,
+        max_input_tokens: Option<u32>,
     ) -> Result<Vec<u32>> {
         let tokenizer = self.backend.tokenizer();
         let mut prompt_token_ids = match prompt {
             Prompt::Text(mut text) => {
-                self.bound_prompt_text(&mut text, prompt_truncation, tokenizer.as_ref())?;
+                if let Some(max_input_tokens) = max_input_tokens {
+                    Self::bound_prompt_text(
+                        &mut text,
+                        max_input_tokens,
+                        prompt_truncation,
+                        tokenizer.as_ref(),
+                    )?;
+                }
                 tokenizer.encode(&text, add_special_tokens)?
             }
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
@@ -176,6 +186,7 @@ impl TextRequestProcessor {
             take(&mut request.prompt),
             request.add_special_tokens,
             request.prompt_truncation.take(),
+            Some(self.max_model_len),
         )?;
         request.prompt = Prompt::TokenIds(prompt_token_ids);
         match &request.prompt {
@@ -185,12 +196,17 @@ impl TextRequestProcessor {
     }
 
     /// Prepare one request's prompt tokens without generation-specific lowering.
+    ///
+    /// Prompt text is not bounded by the context window here: `/tokenize` and
+    /// `count_tokens` count prompts of any length. Python bounds them by
+    /// `--max-tokenize-tokens` instead, which Rust does not implement yet.
     pub fn tokenize(&self, request: TextRequest) -> Result<Vec<u32>> {
         request.validate()?;
         self.prepare_prompt_tokens(
             request.prompt,
             request.add_special_tokens,
             request.prompt_truncation,
+            None,
         )
     }
 
@@ -211,6 +227,7 @@ impl TextRequestProcessor {
             take(&mut request.prompt),
             request.add_special_tokens,
             request.prompt_truncation,
+            Some(self.max_model_len),
         )?;
         let tokenizer = self.backend.tokenizer();
         let sampling_hints = self.backend.sampling_hints()?;
@@ -497,12 +514,14 @@ mod tests {
     fn oversized_prompt_text_is_rejected_before_encoding() {
         let backend = Arc::new(RecordingBackend::new());
         let processor = TextRequestProcessor::new(backend.clone(), 2);
-        let request = TextRequest {
+        let mut request = TextRequest {
             prompt: Prompt::Text("abc".to_string()),
             ..TextRequest::for_test()
         };
 
-        let error = processor.tokenize(request).expect_err("three bytes cannot fit two tokens");
+        let error = processor
+            .tokenize_in_place(&mut request)
+            .expect_err("three bytes cannot fit two tokens");
         assert!(
             backend.encoded.lock().unwrap().is_empty(),
             "prompt was encoded"
@@ -518,7 +537,7 @@ mod tests {
     fn oversized_prompt_text_is_trimmed_before_encoding_when_truncating() {
         let backend = Arc::new(RecordingBackend::new());
         let processor = TextRequestProcessor::new(backend.clone(), 4);
-        let request = TextRequest {
+        let mut request = TextRequest {
             prompt: Prompt::Text("abcdef".to_string()),
             prompt_truncation: Some(PromptTruncation {
                 limit: PromptTruncationLimit::Fixed(2),
@@ -527,7 +546,7 @@ mod tests {
             ..TextRequest::for_test()
         };
 
-        let tokens = processor.tokenize(request).unwrap();
+        let tokens = processor.tokenize_in_place(&mut request).unwrap();
         assert_eq!(*backend.encoded.lock().unwrap(), ["cdef".to_string()]);
         assert_eq!(tokens, b"ef".map(u32::from));
     }

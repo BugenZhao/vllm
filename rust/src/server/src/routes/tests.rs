@@ -15341,6 +15341,35 @@ async fn tokenize_allows_prompts_at_or_above_max_model_len() {
     assert_eq!(chat_status, StatusCode::OK);
     assert!(chat_json["count"].as_u64().expect("count") > 4);
     assert_eq!(chat_json["max_model_len"], 4);
+
+    // Far beyond `max_model_len * max_token_len` bytes, which the generation
+    // routes reject before encoding: `/tokenize` and `count_tokens` still
+    // count it. Python bounds both by `--max-tokenize-tokens` instead.
+    let long_prompt = "hello ".repeat(100);
+    let (status, json) = post_json(
+        &mut app,
+        "/tokenize",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "prompt": long_prompt,
+            "add_special_tokens": false,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["count"], long_prompt.len());
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/messages/count_tokens",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": long_prompt}],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["input_tokens"].as_u64().expect("input_tokens") > long_prompt.len() as u64);
 }
 
 /// Like Python's `TokenizeParams` check, chat, completions and responses
