@@ -420,7 +420,8 @@ async fn systemone_reads_questions_by_id() {
         json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "state": {"ticket": "Charged twice.", "amount": 2.5},
-            "instructions": "You triage tickets.",
+            // The billing header line is stripped like any system message's.
+            "instructions": "x-anthropic-billing-header: cch=123\nYou triage tickets.",
             "questions": {
                 "urgent": {"type": "noul", "instructions": "Is money moving?"},
                 "team": {

@@ -25,7 +25,7 @@ use crate::routes::openai::utils::{
 };
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id, strip_system_billing_headers,
+    resolve_session_id,
 };
 
 /// Lowered chat request plus the public response metadata carried by every SSE
@@ -324,9 +324,7 @@ fn assistant_content(
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
         ChatMessage::System { content, .. } => {
-            let mut content = convert_content(content)?;
-            strip_system_billing_headers(&mut content);
-            Ok(VllmChatMessage::system(content))
+            Ok(VllmChatMessage::system(convert_content(content)?))
         }
         ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
         ChatMessage::Assistant {
