@@ -521,7 +521,9 @@ pub struct SharedRuntimeArgs {
     pub http_timeout_keep_alive: Option<u64>,
     /// Maximum size (bytes) of an incomplete HTTP request head. Helps mitigate
     /// header abuse. Default: 4194304 (4 MB). The Rust frontend requires at
-    /// least 8192.
+    /// least 8192, and also uses it as each connection's largest read
+    /// reservation and as the buffered response size past which it flushes
+    /// before taking more.
     #[arg(long)]
     #[serde(default)]
     pub h11_max_incomplete_event_size: Option<usize>,

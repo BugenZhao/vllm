@@ -323,7 +323,10 @@ pub struct RequestHeadLimits {
     /// Maximum number of headers (`--h11-max-header-count`).
     pub max_headers: usize,
     /// Maximum size in bytes of an incomplete head
-    /// (`--h11-max-incomplete-event-size`).
+    /// (`--h11-max-incomplete-event-size`). It is hyper's `max_buf_size`, which
+    /// is also the size the connection's read buffer may grow to per read while
+    /// a body streams in, and the amount of buffered response bytes past which
+    /// hyper flushes before taking the next body frame.
     pub max_size: usize,
 }
 
