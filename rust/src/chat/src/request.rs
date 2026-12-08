@@ -269,6 +269,25 @@ impl From<Vec<ChatContentPart>> for ChatContent {
     }
 }
 
+/// The header line Claude Code puts at the start of system text.
+const BILLING_HEADER: &str = "x-anthropic-billing-header:";
+
+/// Drop the billing header line from the start of system text, and return
+/// whether any text remains.
+///
+/// Its `cch` value changes on every request, so a prompt that keeps it misses
+/// the prefix cache from the header on.
+pub fn strip_billing_header_line(text: &mut String) -> bool {
+    if text.starts_with(BILLING_HEADER) {
+        if let Some(header_line_end) = text.find('\n') {
+            text.replace_range(..=header_line_end, "");
+        } else {
+            text.clear();
+        }
+    }
+    !text.is_empty()
+}
+
 /// One chat message.
 ///
 /// Original Python API reference:
@@ -825,6 +844,33 @@ impl ChatRequest {
         Ok(())
     }
 
+    /// Drop the billing header line from each text part of the system
+    /// messages. Gateways that translate Anthropic requests to OpenAI routes
+    /// keep the header that `/v1/messages` strips.
+    ///
+    /// Like Python, a part or string that held only the header leaves no part
+    /// behind, while other empty parts stay: templates may render each part.
+    pub(crate) fn strip_system_billing_headers(&mut self) {
+        for message in &mut self.messages {
+            let ChatMessage::System { content } = message else {
+                continue;
+            };
+            match content {
+                ChatContent::Text(text) => {
+                    if !text.is_empty() && !strip_billing_header_line(text) {
+                        *content = ChatContent::Parts(Vec::new());
+                    }
+                }
+                ChatContent::Parts(parts) => parts.retain_mut(|part| match part {
+                    ChatContentPart::Text { text } => {
+                        text.is_empty() || strip_billing_header_line(text)
+                    }
+                    _ => true,
+                }),
+            }
+        }
+    }
+
     /// Return true if this request contains any multimodal content in its
     /// messages.
     pub fn has_multimodal(&self) -> bool {
@@ -914,11 +960,71 @@ mod tests {
     use serde_json::{json, to_value};
 
     use super::{
-        AllowedToolRef, AllowedToolsMode, ChatContent, ChatContentPart, ChatMessage, ChatRole,
-        ChatTool, ChatToolChoice, ResolvedToolContext,
+        AllowedToolRef, AllowedToolsMode, ChatContent, ChatContentPart, ChatMessage, ChatRequest,
+        ChatRole, ChatTool, ChatToolChoice, ResolvedToolContext,
     };
     use crate::Error;
     use crate::event::AssistantContentBlock;
+
+    /// The cases of Python's `test_chat_billing_header.py`, plus the part
+    /// counts the template sees.
+    #[test]
+    fn strip_system_billing_headers_drops_only_header_lines() {
+        let header = "x-anthropic-billing-header: cc_version=2.1.220.300; cch=7adab;";
+        let strip = |content: ChatContent| {
+            let mut request = ChatRequest {
+                messages: vec![ChatMessage::system(content)],
+                ..ChatRequest::for_test()
+            };
+            request.strip_system_billing_headers();
+            let [ChatMessage::System { content }] = &request.messages[..] else {
+                panic!("the system message stays");
+            };
+            content.clone()
+        };
+        let text = |text: &str| ChatContentPart::Text {
+            text: text.to_owned(),
+        };
+
+        assert_eq!(
+            strip(ChatContent::Text(format!("{header}\nYou are an agent."))),
+            ChatContent::Text("You are an agent.".to_owned())
+        );
+        assert_eq!(
+            strip(ChatContent::Parts(vec![
+                text(header),
+                text("You are an agent.")
+            ])),
+            ChatContent::Parts(vec![text("You are an agent.")])
+        );
+        // A header-only string leaves no part, the same as a header-only part.
+        assert_eq!(
+            strip(ChatContent::Text(header.to_owned())),
+            ChatContent::Parts(vec![])
+        );
+        // Empty parts without the header stay.
+        let parts = ChatContent::Parts(vec![text(""), text("body")]);
+        assert_eq!(strip(parts.clone()), parts);
+        for unchanged in [
+            "You are an agent.".to_owned(),
+            format!("Quote: {header}"),
+            "x-anthropic-billing-header-example stays literal".to_owned(),
+        ] {
+            assert_eq!(
+                strip(ChatContent::Text(unchanged.clone())),
+                ChatContent::Text(unchanged)
+            );
+        }
+
+        // Only system messages are stripped.
+        let user = ChatMessage::user(format!("{header}\nHello"));
+        let mut request = ChatRequest {
+            messages: vec![user.clone()],
+            ..ChatRequest::for_test()
+        };
+        request.strip_system_billing_headers();
+        assert_eq!(request.messages, vec![user]);
+    }
 
     #[test]
     fn chat_content_deserializes_from_raw_string() {

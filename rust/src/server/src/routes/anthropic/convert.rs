@@ -6,7 +6,7 @@ use thiserror_ext::AsReport as _;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode,
-    ResolvedToolContext, SamplingParams,
+    ResolvedToolContext, SamplingParams, strip_billing_header_line,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
@@ -22,7 +22,6 @@ use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::types::VllmXargs;
 use crate::utils::{
     ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
-    strip_billing_header_line,
 };
 
 pub(in crate::routes) fn prepare_messages_request(
@@ -170,6 +169,9 @@ fn resolve_tool_context(
 }
 
 impl MessagesInput {
+    /// Claude Code sends the header as its own system block, and lowering joins
+    /// the blocks without a separator, so it is stripped per block here rather
+    /// than left to `vllm-chat`, which sees only the joined text.
     fn strip_system_billing_headers(&mut self) {
         if let Some(system_content) = &mut self.system {
             system_content.strip_billing_headers();

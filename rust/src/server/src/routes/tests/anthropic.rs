@@ -629,23 +629,31 @@ async fn thinking_controls_reach_renderer_and_engine() {
 #[serial]
 async fn messages_strip_billing_headers_only_from_system_instructions() {
     let header = "x-anthropic-billing-header: cch=123";
-    let mut body = messages_request();
-    body["system"] = json!([{"type": "text", "text": format!("{header}\nInstructions")}]);
-    body["messages"] = json!([
-        {"role": "system", "content": header},
-        {"role": "user", "content": header},
-    ]);
-    let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
-        Arc::new(FakeChatBackend::new()),
-        move |request| {
-            let prompt = token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
-            assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt);
-        },
-    )
-    .await;
-    let (status, response) = post_json(&mut app, "/v1/messages", body).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
-    engine_task.finish().await;
+    // Claude Code sends the header as its own block; lowering joins the blocks
+    // without a separator.
+    for system in [
+        json!([{"type": "text", "text": format!("{header}\nInstructions")}]),
+        json!([{"type": "text", "text": header}, {"type": "text", "text": "Instructions"}]),
+    ] {
+        let mut body = messages_request();
+        body["system"] = system;
+        body["messages"] = json!([
+            {"role": "system", "content": header},
+            {"role": "user", "content": header},
+        ]);
+        let (mut app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend::new()),
+            move |request| {
+                let prompt =
+                    token_ids(&format!("system: Instructions\nuser: {header}\nassistant:"));
+                assert_eq!(decode_prompt_token_ids(request).unwrap(), prompt);
+            },
+        )
+        .await;
+        let (status, response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        engine_task.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
