@@ -2087,47 +2087,80 @@
                 {
                   "type": "star",
                   "content": {
-                    "type": "or",
+                    "type": "sequence",
                     "elements": [
                       {
-                        "type": "sequence",
-                        "elements": [
-                          {
-                            "type": "tag",
-                            "begin": "<|channel|>analysis<|message|>",
-                            "content": {
-                              "type": "any_text",
-                              "excludes": [],
-                              "max_tokens": null,
-                              "max_chars": null
-                            },
-                            "end": "<|end|>"
-                          },
-                          {
-                            "type": "const_string",
-                            "value": "<|start|>assistant"
-                          }
-                        ]
+                        "type": "tag",
+                        "begin": "<|channel|>analysis<|message|>",
+                        "content": {
+                          "type": "any_text",
+                          "excludes": [],
+                          "max_tokens": null,
+                          "max_chars": null
+                        },
+                        "end": "<|end|>"
                       },
                       {
-                        "type": "sequence",
-                        "elements": [
-                          {
-                            "type": "tag",
-                            "begin": "<|channel|>commentary<|message|>",
-                            "content": {
-                              "type": "any_text",
-                              "excludes": [],
-                              "max_tokens": null,
-                              "max_chars": null
+                        "type": "const_string",
+                        "value": "<|start|>assistant"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "type": "optional",
+                  "content": {
+                    "type": "sequence",
+                    "elements": [
+                      {
+                        "type": "tag",
+                        "begin": "<|channel|>commentary<|message|>",
+                        "content": {
+                          "type": "json_schema",
+                          "json_schema": {
+                            "type": "object",
+                            "properties": {
+                              "answer": {
+                                "type": "string"
+                              }
                             },
-                            "end": "<|end|>"
+                            "required": [
+                              "answer"
+                            ]
                           },
-                          {
-                            "type": "const_string",
-                            "value": "<|start|>assistant"
-                          }
-                        ]
+                          "style": "json",
+                          "any_order": false,
+                          "max_whitespace_cnt": null,
+                          "excludes": []
+                        },
+                        "end": "<|end|>"
+                      },
+                      {
+                        "type": "const_string",
+                        "value": "<|start|>assistant"
+                      },
+                      {
+                        "type": "star",
+                        "content": {
+                          "type": "sequence",
+                          "elements": [
+                            {
+                              "type": "tag",
+                              "begin": "<|channel|>analysis<|message|>",
+                              "content": {
+                                "type": "any_text",
+                                "excludes": [],
+                                "max_tokens": null,
+                                "max_chars": null
+                              },
+                              "end": "<|end|>"
+                            },
+                            {
+                              "type": "const_string",
+                              "value": "<|start|>assistant"
+                            }
+                          ]
+                        }
                       }
                     ]
                   }
