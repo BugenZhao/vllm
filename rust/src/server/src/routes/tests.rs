@@ -2782,6 +2782,92 @@ async fn render_server_answers_load_and_version() {
     );
 }
 
+/// Like Python's render server, `vllm-rs render` serves `/tokenize` (both
+/// forms) and `/detokenize`; without `--max-model-len` it reports the length
+/// as `null`, as its model cards do.
+#[tokio::test]
+async fn render_server_tokenizes_and_detokenizes() {
+    let mut seen = Vec::new();
+    for max_model_len in [Some(128), None] {
+        let mut app = test_render_app_with_max_model_len(max_model_len);
+        let (status, completion) = post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "render-model",
+                "prompt": "hi",
+                "add_special_tokens": false,
+                "return_token_strs": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, chat) = post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut detokenized = Vec::new();
+        for tokens in [&completion["tokens"], &chat["tokens"]] {
+            let (status, json) = post_json(
+                &mut app,
+                "/detokenize",
+                json!({"model": "render-model", "tokens": tokens}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            detokenized.push(json["prompt"].clone());
+        }
+        seen.push((completion, detokenized));
+    }
+    expect_test::expect![[r#"
+        [
+            (
+                Object {
+                    "count": Number(2),
+                    "max_model_len": Number(128),
+                    "tokens": Array [
+                        Number(104),
+                        Number(105),
+                    ],
+                    "token_strs": Array [
+                        String("h"),
+                        String("i"),
+                    ],
+                },
+                [
+                    String("hi"),
+                    String("user: hi\nassistant:"),
+                ],
+            ),
+            (
+                Object {
+                    "count": Number(2),
+                    "max_model_len": Null,
+                    "tokens": Array [
+                        Number(104),
+                        Number(105),
+                    ],
+                    "token_strs": Array [
+                        String("h"),
+                        String("i"),
+                    ],
+                },
+                [
+                    String("hi"),
+                    String("user: hi\nassistant:"),
+                ],
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&seen);
+}
+
 #[tokio::test]
 async fn render_chat_returns_generate_request_with_header_request_id() {
     let mut app = test_render_app();

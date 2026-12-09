@@ -159,8 +159,8 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/messages", post(anthropic::messages))
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
-        .route("/tokenize", post(tokenize::tokenize))
-        .route("/detokenize", post(tokenize::detokenize));
+        .route("/tokenize", post(tokenize::tokenize::<AppState>))
+        .route("/detokenize", post(tokenize::detokenize::<AppState>));
 
     // Without a read strategy Python answers 501 too, so these routes give
     // Python's messages instead of pointing at the Python frontend.

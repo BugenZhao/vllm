@@ -50,6 +50,11 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route("/metrics", get(super::metrics::scrape))
         .route("/load", get(load))
         .route("/version", get(version))
+        .route("/tokenize", post(super::tokenize::tokenize::<RenderState>))
+        .route(
+            "/detokenize",
+            post(super::tokenize::detokenize::<RenderState>),
+        )
         .route("/v1/models", get(list_models))
         .route(
             "/v1/chat/completions/render",

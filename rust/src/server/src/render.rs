@@ -146,6 +146,9 @@ impl RenderState {
 pub(crate) trait RenderContext: Send + Sync + 'static {
     fn chat_processor(&self) -> &ChatRequestProcessor;
     fn text_processor(&self) -> &TextRequestProcessor;
+    /// The model context length, or `None` on a render server started
+    /// without `--max-model-len`.
+    fn max_model_len(&self) -> Option<u32>;
     /// Resolve the requested model against the served models and LoRA adapters.
     fn resolve_model(
         &self,
@@ -162,6 +165,10 @@ impl RenderContext for AppState {
         self.chat.text().request_processor()
     }
 
+    fn max_model_len(&self) -> Option<u32> {
+        Some(self.llm().info().max_model_len)
+    }
+
     async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
         self.resolve_model_with_loras(model).await
     }
@@ -174,6 +181,10 @@ impl RenderContext for RenderState {
 
     fn text_processor(&self) -> &TextRequestProcessor {
         &self.text
+    }
+
+    fn max_model_len(&self) -> Option<u32> {
+        self.max_model_len
     }
 
     /// Accept LoRA adapter names as the model, like Python. Rendering does not

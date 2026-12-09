@@ -229,6 +229,24 @@ fn render_args_select_native_glm5_next() {
     );
 }
 
+/// `render` serves `/tokenize` and `/detokenize` without a token limit, so it
+/// refuses one at startup, as `serve` does.
+#[test]
+fn render_refuses_max_tokenize_tokens() {
+    let error = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen3-0.6B",
+        "--max-tokenize-tokens",
+        "4096",
+    ])
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not implemented in Rust frontend yet"),
+        "{error}"
+    );
+}
+
 /// `serve` and `render` read the HTTP middleware flags the same way, like
 /// Python, which applies that middleware to every server role.
 #[test]

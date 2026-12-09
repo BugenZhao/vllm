@@ -63,7 +63,7 @@ use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
+use crate::cli::unsupported::{AtMost, Fixed, Unsupported, UnsupportedArgs};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -285,6 +285,10 @@ pub struct RenderArgs {
     /// CORS, API-key authentication and request-ID header options.
     #[command(flatten)]
     http: HttpMiddlewareArgs,
+    /// Maximum number of tokens allowed in /tokenize and /detokenize requests.
+    /// Like Python, it can also be set through `VLLM_MAX_TOKENIZE_TOKENS`.
+    #[arg(long, env = "VLLM_MAX_TOKENIZE_TOKENS")]
+    max_tokenize_tokens: Option<Unsupported>,
 }
 
 impl RenderArgs {

@@ -175,7 +175,9 @@ pub struct DetokenizeRequest {
 #[derive(Debug, Clone, Serialize)]
 pub struct TokenizeResponse {
     pub count: usize,
-    pub max_model_len: u32,
+    /// `None` on a render server started without `--max-model-len`, like its
+    /// model cards.
+    pub max_model_len: Option<u32>,
     pub tokens: Vec<u32>,
     pub token_strs: Option<Vec<String>>,
 }
