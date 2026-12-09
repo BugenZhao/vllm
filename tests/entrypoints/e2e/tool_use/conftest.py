@@ -74,9 +74,7 @@ def pytest_itemcollected(item):
     # The mistral package has its own server configs.
     if item.path.parent != Path(__file__).parent:
         return
-    config = CONFIGS[item.callspec.params["server_config"]]
-    tests = config.get("rust_frontend_tests", ())
-    if tests != "all" and item.originalname not in tests:
-        item.add_marker(
-            pytest.mark.skip_rust_frontend("not triaged yet with this model")
-        )
+    skip = CONFIGS[item.callspec.params["server_config"]].get("rust_frontend_skip", {})
+    reason = skip if isinstance(skip, str) else skip.get(item.originalname)
+    if reason is not None:
+        item.add_marker(pytest.mark.skip_rust_frontend(reason))
