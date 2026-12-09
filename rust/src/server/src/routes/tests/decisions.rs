@@ -144,12 +144,13 @@ async fn decisions_read_each_question_from_its_label_logprobs() {
                     "levels": [{"label": "none"}, {"label": "total"}],
                 },
             ],
+            "read_kwargs": {},
             "cache_salt": "salt",
         }),
     )
     .await;
-    engine_task.finish().await;
     assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
 
     let tokenizer = chatml_tokenizer(true);
     let engine_requests = (requests.lock().unwrap().iter())
@@ -431,14 +432,15 @@ async fn systemone_reads_questions_by_id() {
                 "tone": {"type": "score", "instructions": "How upset?", "criteria": ["calm", "angry"]},
             },
             "chat_template_kwargs": {"enable_thinking": null, "flavor": "x"},
+            "read_kwargs": null,
             "cache_salt": "salt",
             "priority": 5,
             "request_id": "req",
         }),
     )
     .await;
-    engine_task.finish().await;
     assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.finish().await;
     json["created"] = json!("<created>");
 
     let tokenizer = chatml_tokenizer(true);
@@ -612,6 +614,63 @@ async fn systemone_refuses_what_python_refuses() {
             "400 Bad Request: questions: at most 64 for this model",
             "400 Bad Request: questions: needs at least one question",
             "400 Bad Request: question 'q': noul criteria must be an object with true and false",
+        ]
+    "#]].assert_debug_eq(&messages);
+}
+
+/// A next-token read takes no `read_kwargs`: `null` and `{}` pass (see the
+/// read tests above), anything else is refused like Python.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn decisions_take_no_read_kwargs() {
+    let (state, engine_task) = test_admin_state_with_backend_and_engine_script(
+        default_ready_response(),
+        chatml_backend(true),
+        with_probed_decisions,
+        no_engine_requests,
+    )
+    .await;
+    let mut app = build_router(state);
+    let predicate = json!({"type": "predicate", "instructions": "Q?"});
+    let choice = json!({"type": "choice", "criteria": {"a": null, "b": null}});
+    let mut messages = Vec::new();
+    for (uri, body) in [
+        (
+            "/v1/decisions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "x",
+                "questions": [predicate],
+                "read_kwargs": {"layout": "packed", "attention": 1},
+            }),
+        ),
+        (
+            "/v1/decisions",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "input": "x",
+                "questions": [predicate],
+                "read_kwargs": [],
+            }),
+        ),
+        (
+            "/v1/systemone",
+            json!({"state": "x", "questions": {"q": choice}, "read_kwargs": {"layout": "packed"}}),
+        ),
+    ] {
+        let (status, json) = post(&mut app, uri, None, body).await;
+        messages.push(format!(
+            "{uri}: {status} (param {}): {}",
+            json["error"]["param"],
+            json["error"]["message"].as_str().unwrap()
+        ));
+    }
+    engine_task.finish().await;
+    expect_test::expect![[r#"
+        [
+            "/v1/decisions: 400 Bad Request (param \"read_kwargs\"): read_kwargs: this model takes none, got [\"attention\", \"layout\"]",
+            "/v1/decisions: 400 Bad Request (param \"body.read_kwargs\"): Failed to deserialize the JSON body into the target type: read_kwargs: invalid type: sequence, expected a map at line 1 column 115",
+            "/v1/systemone: 400 Bad Request (param \"read_kwargs\"): read_kwargs: this model takes none, got [\"layout\"]",
         ]
     "#]].assert_debug_eq(&messages);
 }

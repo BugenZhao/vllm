@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use futures::future;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror_ext::AsReport as _;
 use vllm_chat::{ChatLlm, ChatMessage, ChatOptions, ChatRequest, ChatRole, ResolvedToolContext};
 use vllm_engine_core_client::protocol::lora::LoraRequest;
@@ -60,6 +60,20 @@ pub(super) struct ReadOptions {
     pub lora_request: Option<LoraRequest>,
     pub priority: i32,
     pub cache_salt: Option<String>,
+}
+
+/// Refuse a request's `read_kwargs`: a next-token read takes none, so only
+/// `null` and `{}` pass. Python's `ReadStrategy.check_read_kwargs`.
+pub(super) fn check_read_kwargs(read_kwargs: Option<&Map<String, Value>>) -> Result<(), ApiError> {
+    if let Some(read_kwargs) = read_kwargs.filter(|read_kwargs| !read_kwargs.is_empty()) {
+        let mut keys: Vec<_> = read_kwargs.keys().collect();
+        keys.sort();
+        bail_invalid_request!(
+            param = "read_kwargs",
+            "read_kwargs: this model takes none, got {keys:?}"
+        );
+    }
+    Ok(())
 }
 
 impl NextTokenReads {

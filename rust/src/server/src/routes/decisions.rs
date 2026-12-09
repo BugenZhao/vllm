@@ -25,7 +25,7 @@ use indexmap::IndexMap;
 pub(crate) use next_token::NextTokenReads;
 use tracing_futures::Instrument as _;
 
-use self::next_token::{MAX_QUESTIONS, QuestionRead, ReadOptions};
+use self::next_token::{MAX_QUESTIONS, QuestionRead, ReadOptions, check_read_kwargs};
 use self::questions::{Question, QuestionOption, QuestionType, argmax};
 use self::structured::{StructuredDecisionRequest, StructuredDecisionResponse};
 use self::types::{
@@ -52,6 +52,7 @@ pub async fn decisions(
         bail_invalid_request!("questions: at most {MAX_QUESTIONS} for this model");
     }
     let questions = (request.questions.iter()).map(read_question).collect::<Result<Vec<_>, _>>()?;
+    check_read_kwargs(request.read_kwargs.as_ref())?;
     if request.joint {
         bail_invalid_request!(
             "joint: this model reads each question on its own; joint reads need DiffusionGemma"
@@ -106,6 +107,7 @@ pub async fn systemone(
     lora_resolution.model_names.check(request.model.as_deref())?;
     let (ids, questions): (Vec<_>, Vec<_>) =
         structured::parse_questions(&request.questions)?.into_iter().unzip();
+    check_read_kwargs(request.read_kwargs.as_ref())?;
     request.check_media(state.chat.supports_multimodal())?;
     if request.joint {
         bail_invalid_request!(
