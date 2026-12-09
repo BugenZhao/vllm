@@ -10,7 +10,7 @@ use axum::Router;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::from_fn;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,8 +20,8 @@ use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
-use crate::middleware::request_body_layer;
-use crate::render::{RenderContext, RenderState};
+use crate::middleware::{self, request_body_layer};
+use crate::render::{HttpMiddleware, RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
 use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
@@ -40,7 +40,8 @@ use crate::routes::openai::{
 use crate::utils::{resolve_request_context, unix_timestamp};
 
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
-    Router::new()
+    let http = state.http.clone();
+    let router = Router::new()
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
@@ -61,7 +62,32 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         )
         .with_state(state)
         .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
-        .layer(from_fn(crate::middleware::track_http_metrics))
+        .layer(from_fn(crate::middleware::track_http_metrics));
+    with_http_middleware(router, http)
+}
+
+/// Wrap `router` in the HTTP middleware Python applies to every server role
+/// (`init_entrypoints_middleware`): CORS, API-key authentication and
+/// request-ID headers, layered in the same order as the main server.
+fn with_http_middleware(router: Router, http: HttpMiddleware) -> Router {
+    let HttpMiddleware {
+        cors,
+        api_keys,
+        enable_request_id_headers,
+    } = http;
+    let mut router = router
+        .layer(middleware::cors_layer(&cors))
+        .layer(from_fn(middleware::strip_cors_on_no_origin));
+    if api_keys.is_enabled() {
+        router = router.layer(from_fn_with_state(
+            api_keys,
+            middleware::authenticate_api_key,
+        ));
+    }
+    if enable_request_id_headers {
+        router = router.layer(from_fn(middleware::set_request_id_header));
+    }
+    router
 }
 
 async fn health() -> StatusCode {

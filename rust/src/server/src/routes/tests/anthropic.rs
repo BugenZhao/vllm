@@ -502,6 +502,7 @@ async fn messages_render_matches_the_prompt_messages_prefills() {
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
         chat: ChatRequestProcessor::new(backend.clone(), None, None),
         lora_modules: Vec::new(),
+        http: Default::default(),
     }));
     let mut render_body = body.clone();
     render_body["model"] = json!("render-model");
@@ -547,6 +548,7 @@ async fn messages_render_keeps_tool_calls_of_a_final_assistant_turn() {
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        http: Default::default(),
     }));
     for (assistant, expected) in [
         (

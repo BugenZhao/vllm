@@ -610,7 +610,10 @@ impl fmt::Debug for RedactedApiKeys<'_> {
     }
 }
 
-fn fmt_redacted_api_keys(api_keys: &[String], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+pub(crate) fn fmt_redacted_api_keys(
+    api_keys: &[String],
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
     fmt::Debug::fmt(&RedactedApiKeys(api_keys), f)
 }
 

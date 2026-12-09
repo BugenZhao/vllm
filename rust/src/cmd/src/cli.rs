@@ -8,6 +8,7 @@
 //! - Environment variables: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/envs.py#L472>
 
 mod args_json;
+mod http_middleware;
 mod logging;
 mod media;
 mod model;
@@ -28,7 +29,7 @@ use educe::Educe;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use serde_with::{DefaultOnNull, OneOrMany, serde_as};
+use serde_with::serde_as;
 use thiserror_ext::AsReport as _;
 use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
@@ -46,7 +47,7 @@ use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopolog
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
     AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
+    CoordinatorMode, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
     DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
     DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
     FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
@@ -57,6 +58,7 @@ use vllm_tracing::{LogFormatter, LogLevel};
 
 pub use crate::cli::args_json::ArgsJsonError;
 use crate::cli::args_json::parse_runtime_args_json;
+use crate::cli::http_middleware::HttpMiddlewareArgs;
 use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
@@ -280,6 +282,9 @@ pub struct RenderArgs {
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
+    /// CORS, API-key authentication and request-ID header options.
+    #[command(flatten)]
+    http: HttpMiddlewareArgs,
 }
 
 impl RenderArgs {
@@ -324,6 +329,9 @@ impl RenderArgs {
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             tls,
+            cors: self.http.cors_config(),
+            api_keys: self.http.api_key,
+            enable_request_id_headers: self.http.enable_request_id_headers,
         }
     }
 }
@@ -713,15 +721,6 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub enable_force_include_usage: bool,
 
-    /// If specified, API server will add X-Request-Id header to responses.
-    #[arg(
-        long,
-        default_missing_value = "true",
-        num_args = 0..=1
-    )]
-    #[serde(default)]
-    pub enable_request_id_headers: bool,
-
     /// If set to True, log the stack trace of error responses. Defaults to
     /// `VLLM_SERVER_DEV_MODE`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
@@ -771,14 +770,6 @@ pub struct SharedRuntimeArgs {
     #[arg(long)]
     #[serde(default)]
     pub fingerprint_value: Option<String>,
-
-    /// If provided, the server will require one of these keys to be presented
-    /// in the Authorization header.
-    #[educe(Debug(ignore))]
-    #[arg(long, env = "VLLM_API_KEY", value_delimiter = ' ')]
-    #[serde_as(as = "DefaultOnNull<OneOrMany<_>>")]
-    #[serde(default)]
-    pub api_key: Vec<String>,
 
     /// Disable periodic logging of engine statistics (throughput, queue depth,
     /// cache usage). Engines also stop recording stats, so metrics derived from
@@ -944,29 +935,10 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub served_model_name: Vec<String>,
 
-    /// CORS allowed origins as a JSON list. Defaults to `[]` (no cross-origin access).
-    #[arg(long, value_parser = parse_json::<JsonStringList>, value_name = "JSON", default_value = "[]")]
-    #[serde(default = "default_cors_origins")]
-    pub allowed_origins: JsonStringList,
-
-    /// CORS allowed methods as a JSON list. `["*"]` allows the standard set.
-    #[arg(long, value_parser = parse_json::<JsonStringList>, value_name = "JSON", default_value = r#"["*"]"#)]
-    #[serde(default = "default_cors_wildcard")]
-    pub allowed_methods: JsonStringList,
-
-    /// CORS allowed request headers as a JSON list. `["*"]` mirrors the request.
-    #[arg(long, value_parser = parse_json::<JsonStringList>, value_name = "JSON", default_value = r#"["*"]"#)]
-    #[serde(default = "default_cors_wildcard")]
-    pub allowed_headers: JsonStringList,
-
-    /// Allow CORS credentials (cookies, authorization headers).
-    #[arg(
-        long,
-        default_missing_value = "true",
-        num_args = 0..=1
-    )]
-    #[serde(default)]
-    pub allow_credentials: bool,
+    /// CORS, API-key authentication and request-ID header options.
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub http: HttpMiddlewareArgs,
 
     /// Disable the per-response HTTP access log.
     #[arg(
@@ -1216,11 +1188,11 @@ impl SharedRuntimeArgs {
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
             fingerprint_mode: self.fingerprint_mode_config(),
-            cors: self.cors_config(),
+            cors: self.http.cors_config(),
             access_log: self.access_log_config(),
             tls: self.ssl.tls_config(),
             root_path: self.root_path.clone().filter(|root_path| !root_path.is_empty()),
-            api_keys: self.api_key.clone(),
+            api_keys: self.http.api_key.clone(),
             shutdown_timeout: self.shutdown_timeout(),
             keep_alive_on_engine_death: self.keep_alive_on_engine_death,
             keep_alive_timeout: self.keep_alive_timeout(),
@@ -1274,7 +1246,7 @@ impl SharedRuntimeArgs {
             default_return_tokens_as_token_ids: self.return_tokens_as_token_ids,
             enable_per_request_metrics: self.enable_per_request_metrics,
             force_include_usage: self.enable_force_include_usage,
-            enable_request_id_headers: self.enable_request_id_headers,
+            enable_request_id_headers: self.http.enable_request_id_headers,
             log_error_stack: self.log_error_stack.unwrap_or(self.server_dev_mode),
             enable_scale_out: self.tokens_only
                 || self.enable_scale_out.unwrap_or(self.server_dev_mode),
@@ -1329,15 +1301,6 @@ impl SharedRuntimeArgs {
                 .collect(),
         }
     }
-
-    fn cors_config(&self) -> CorsConfig {
-        CorsConfig {
-            allow_origins: self.allowed_origins.0.clone(),
-            allow_methods: self.allowed_methods.0.clone(),
-            allow_headers: self.allowed_headers.0.clone(),
-            allow_credentials: self.allow_credentials,
-        }
-    }
 }
 
 /// `--decisions-read-strategy` values: the Python read strategies the Rust
@@ -1387,10 +1350,6 @@ fn default_stream_interval() -> NonZeroU32 {
     NonZeroU32::MIN
 }
 
-fn default_cors_wildcard() -> JsonStringList {
-    JsonStringList(vec!["*".to_string()])
-}
-
 /// Python default: `mm_processor_cache_gb: float = Field(default=4, ge=0)`.
 fn default_mm_processor_cache_gb() -> f64 {
     4.0
@@ -1404,10 +1363,6 @@ fn default_mm_shm_cache_max_object_size_mb() -> u64 {
 
 fn gib_to_bytes(gib: f64) -> usize {
     (gib * (1u64 << 30) as f64) as usize
-}
-
-fn default_cors_origins() -> JsonStringList {
-    JsonStringList(Vec::new())
 }
 
 fn default_py_bootstrap_parser_selection() -> ParserSelection {

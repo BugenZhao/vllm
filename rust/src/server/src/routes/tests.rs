@@ -76,8 +76,9 @@ use crate::config::{
     AccessLogConfig, ApiServerOptions, CorsConfig, DEFAULT_REQUEST_BODY_LIMIT_BYTES, LoraModulePath,
 };
 use crate::lora::LoadLoraError;
+use crate::middleware::ApiKeys;
 use crate::model_names::ServedModelNames;
-use crate::render::RenderState;
+use crate::render::{HttpMiddleware, RenderState};
 use crate::state::AppState;
 
 mod anthropic;
@@ -937,6 +938,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        http: Default::default(),
     }
 }
 
@@ -2704,6 +2706,57 @@ fn metric_delta(
         - metric_value(rendered_before, metric, labels).unwrap_or(0.0)
 }
 
+/// The render server applies the HTTP middleware Python gives every server
+/// role: API-key auth on guarded routes only, CORS, and request-ID headers.
+#[tokio::test]
+async fn render_server_applies_http_middleware() {
+    let mut app = build_render_router(Arc::new(RenderState {
+        http: HttpMiddleware {
+            cors: CorsConfig {
+                allow_origins: vec!["http://a.com".to_string()],
+                ..CorsConfig::default()
+            },
+            api_keys: ApiKeys::new(["secret".to_string()]),
+            enable_request_id_headers: true,
+        },
+        ..test_render_state(Some(128))
+    }));
+    let mut seen = Vec::new();
+    for (uri, authorization) in [
+        ("/v1/models", None),
+        ("/v1/models", Some("Bearer wrong")),
+        ("/v1/models", Some("Bearer secret")),
+        ("/health", None),
+    ] {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("origin", "http://a.com")
+            .header("X-Request-Id", "req-1");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let response = app
+            .call(request.body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        seen.push(format!(
+            "{uri} {authorization:?}: {} request-id={:?} allow-origin={:?}",
+            response.status(),
+            header_value(&response, "x-request-id"),
+            header_value(&response, "access-control-allow-origin"),
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            "/v1/models None: 401 Unauthorized request-id=Some(\"req-1\") allow-origin=None",
+            "/v1/models Some(\"Bearer wrong\"): 401 Unauthorized request-id=Some(\"req-1\") allow-origin=None",
+            "/v1/models Some(\"Bearer secret\"): 200 OK request-id=Some(\"req-1\") allow-origin=Some(\"http://a.com\")",
+            "/health None: 200 OK request-id=Some(\"req-1\") allow-origin=Some(\"http://a.com\")",
+        ]
+    "#]].assert_debug_eq(&seen);
+}
+
 #[tokio::test]
 async fn render_chat_returns_generate_request_with_header_request_id() {
     let mut app = test_render_app();
@@ -3093,6 +3146,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        http: Default::default(),
     }))
 }
 
@@ -3477,6 +3531,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            http: Default::default(),
         }));
         let (status, json) = post_json(
             &mut app,
