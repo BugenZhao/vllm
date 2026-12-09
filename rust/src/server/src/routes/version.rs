@@ -11,8 +11,8 @@ use crate::state::AppState;
 
 #[derive(Serialize)]
 pub(crate) struct VersionResponse {
-    version: String,
-    rust_frontend_version: &'static str,
+    pub(crate) version: String,
+    pub(crate) rust_frontend_version: &'static str,
 }
 
 /// Get engine and Rust frontend version metadata.

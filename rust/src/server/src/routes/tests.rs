@@ -76,8 +76,9 @@ use crate::config::{
     AccessLogConfig, ApiServerOptions, CorsConfig, DEFAULT_REQUEST_BODY_LIMIT_BYTES, LoraModulePath,
 };
 use crate::lora::LoadLoraError;
+use crate::middleware::ApiKeys;
 use crate::model_names::ServedModelNames;
-use crate::render::RenderState;
+use crate::render::{HttpMiddleware, RenderState};
 use crate::state::AppState;
 
 mod anthropic;
@@ -937,6 +938,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        http: Default::default(),
     }
 }
 
@@ -2704,6 +2706,168 @@ fn metric_delta(
         - metric_value(rendered_before, metric, labels).unwrap_or(0.0)
 }
 
+/// The render server applies the HTTP middleware Python gives every server
+/// role: API-key auth on guarded routes only, CORS, and request-ID headers.
+#[tokio::test]
+async fn render_server_applies_http_middleware() {
+    let mut app = build_render_router(Arc::new(RenderState {
+        http: HttpMiddleware {
+            cors: CorsConfig {
+                allow_origins: vec!["http://a.com".to_string()],
+                ..CorsConfig::default()
+            },
+            api_keys: ApiKeys::new(["secret".to_string()]),
+            enable_request_id_headers: true,
+        },
+        ..test_render_state(Some(128))
+    }));
+    let mut seen = Vec::new();
+    for (uri, authorization) in [
+        ("/v1/models", None),
+        ("/v1/models", Some("Bearer wrong")),
+        ("/v1/models", Some("Bearer secret")),
+        ("/health", None),
+    ] {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("origin", "http://a.com")
+            .header("X-Request-Id", "req-1");
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let response = app
+            .call(request.body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        seen.push(format!(
+            "{uri} {authorization:?}: {} request-id={:?} allow-origin={:?}",
+            response.status(),
+            header_value(&response, "x-request-id"),
+            header_value(&response, "access-control-allow-origin"),
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            "/v1/models None: 401 Unauthorized request-id=Some(\"req-1\") allow-origin=None",
+            "/v1/models Some(\"Bearer wrong\"): 401 Unauthorized request-id=Some(\"req-1\") allow-origin=None",
+            "/v1/models Some(\"Bearer secret\"): 200 OK request-id=Some(\"req-1\") allow-origin=Some(\"http://a.com\")",
+            "/health None: 200 OK request-id=Some(\"req-1\") allow-origin=Some(\"http://a.com\")",
+        ]
+    "#]].assert_debug_eq(&seen);
+}
+
+/// Like Python's render server, `/load` reports no load (render serves none
+/// of the counted routes) and `/version` the vLLM version it was built for.
+#[tokio::test]
+async fn render_server_answers_load_and_version() {
+    let mut app = test_render_app();
+    let mut bodies = Vec::new();
+    for uri in ["/load", "/version"] {
+        let response = app
+            .call(Request::builder().uri(uri).body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        bodies.push(serde_json::from_slice::<serde_json::Value>(&body).expect("json body"));
+    }
+    assert_eq!(bodies[0], json!({"server_load": 0}));
+    assert_eq!(
+        bodies[1],
+        json!({
+            "version": vllm_build_info::VERSION,
+            "rust_frontend_version": vllm_build_info::VERSION,
+        })
+    );
+}
+
+/// Like Python's render server, `vllm-rs render` serves `/tokenize` (both
+/// forms) and `/detokenize`; without `--max-model-len` it reports the length
+/// as `null`, as its model cards do.
+#[tokio::test]
+async fn render_server_tokenizes_and_detokenizes() {
+    let mut seen = Vec::new();
+    for max_model_len in [Some(128), None] {
+        let mut app = test_render_app_with_max_model_len(max_model_len);
+        let (status, completion) = post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "render-model",
+                "prompt": "hi",
+                "add_special_tokens": false,
+                "return_token_strs": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, chat) = post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut detokenized = Vec::new();
+        for tokens in [&completion["tokens"], &chat["tokens"]] {
+            let (status, json) = post_json(
+                &mut app,
+                "/detokenize",
+                json!({"model": "render-model", "tokens": tokens}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            detokenized.push(json["prompt"].clone());
+        }
+        seen.push((completion, detokenized));
+    }
+    expect_test::expect![[r#"
+        [
+            (
+                Object {
+                    "count": Number(2),
+                    "max_model_len": Number(128),
+                    "tokens": Array [
+                        Number(104),
+                        Number(105),
+                    ],
+                    "token_strs": Array [
+                        String("h"),
+                        String("i"),
+                    ],
+                },
+                [
+                    String("hi"),
+                    String("user: hi\nassistant:"),
+                ],
+            ),
+            (
+                Object {
+                    "count": Number(2),
+                    "max_model_len": Null,
+                    "tokens": Array [
+                        Number(104),
+                        Number(105),
+                    ],
+                    "token_strs": Array [
+                        String("h"),
+                        String("i"),
+                    ],
+                },
+                [
+                    String("hi"),
+                    String("user: hi\nassistant:"),
+                ],
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&seen);
+}
+
 #[tokio::test]
 async fn render_chat_returns_generate_request_with_header_request_id() {
     let mut app = test_render_app();
@@ -3093,6 +3257,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        http: Default::default(),
     }))
 }
 
@@ -3477,6 +3642,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            http: Default::default(),
         }));
         let (status, json) = post_json(
             &mut app,

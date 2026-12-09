@@ -16,11 +16,11 @@ use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 
 use crate::error::{ApiError, chat_request_error, text_request_error};
+use crate::render::RenderContext;
 use crate::routes::tokenize::types::{
     DetokenizeRequest, DetokenizeResponse, TokenizeChatRequest, TokenizeCompletionRequest,
     TokenizeRequest, TokenizeResponse,
 };
-use crate::state::AppState;
 use crate::utils::resolve_request_id;
 
 /// Build the `token_strs` vector when requested, via the tokenizer vocab.
@@ -29,24 +29,24 @@ fn token_strs(tokenizer: &vllm_text::tokenizer::DynTokenizer, ids: &[u32]) -> Ve
     ids.iter().map(|&id| tokenizer.id_to_token(id).unwrap_or_default()).collect()
 }
 
-async fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
-    state.resolve_model_with_loras(model).await.model_names.check(model)
+async fn check_model(state: &impl RenderContext, model: Option<&str>) -> Result<(), ApiError> {
+    state.resolve_model(model).await.model_names.check(model)
 }
 
-pub async fn tokenize(
-    State(state): State<Arc<AppState>>,
+pub(crate) async fn tokenize<S: RenderContext>(
+    State(state): State<Arc<S>>,
     headers: HeaderMap,
     body: Result<Json<TokenizeRequest>, JsonRejection>,
 ) -> Result<Json<TokenizeResponse>, ApiError> {
     let Json(body) = body?;
     // Python names it `tokenize-<X-Request-Id or a random ID>`.
     let request_id = resolve_request_id(&headers, "tokenize-", None)?;
-    let tokenizer = state.chat.text().tokenizer();
-    let max_model_len = state.llm().info().max_model_len;
+    let tokenizer = state.text_processor().tokenizer();
+    let max_model_len = state.max_model_len();
 
     let (tokens, want_strs) = match body {
-        TokenizeRequest::Completion(req) => tokenize_completion(&state, &request_id, req).await?,
-        TokenizeRequest::Chat(req) => tokenize_chat(&state, &request_id, req).await?,
+        TokenizeRequest::Completion(req) => tokenize_completion(&*state, &request_id, req).await?,
+        TokenizeRequest::Chat(req) => tokenize_chat(&*state, &request_id, req).await?,
     };
 
     let token_strs = want_strs.then(|| token_strs(&tokenizer, &tokens));
@@ -59,16 +59,14 @@ pub async fn tokenize(
 }
 
 async fn tokenize_completion(
-    state: &AppState,
+    state: &impl RenderContext,
     request_id: &str,
     req: TokenizeCompletionRequest,
 ) -> Result<(Vec<u32>, bool), ApiError> {
     check_model(state, req.model.as_deref()).await?;
     let return_token_strs = req.return_token_strs;
     let tokens = state
-        .chat
-        .text()
-        .request_processor()
+        .text_processor()
         .tokenize(req.into_text_request(request_id.to_string()))
         .map_err(|error| text_request_error("tokenize failed", error))?;
     Ok((tokens, return_token_strs))
@@ -79,7 +77,7 @@ async fn tokenize_completion(
 /// Checks the model name, prepares without engine submission, and maps errors
 /// to [`ApiError`].
 async fn tokenize_chat(
-    state: &AppState,
+    state: &impl RenderContext,
     request_id: &str,
     req: TokenizeChatRequest,
 ) -> Result<(Vec<u32>, bool), ApiError> {
@@ -88,27 +86,24 @@ async fn tokenize_chat(
     // `continue_final_message` / `add_generation_prompt` mutual exclusion is
     // enforced in `normalize_generation_prompt_mode` inside `into_chat_request`.
     let text_request = state
-        .chat
-        .request_processor()
+        .chat_processor()
         .prepare_for_tokenization(req.into_chat_request(request_id.to_string())?)
         .await
         .map_err(|error| chat_request_error("tokenize failed", error))?;
     let tokens = state
-        .chat
-        .text()
-        .request_processor()
+        .text_processor()
         .tokenize(text_request)
         .map_err(|error| text_request_error("tokenize failed", error))?;
     Ok((tokens, return_token_strs))
 }
 
-pub async fn detokenize(
-    State(state): State<Arc<AppState>>,
+pub(crate) async fn detokenize<S: RenderContext>(
+    State(state): State<Arc<S>>,
     body: Result<Json<DetokenizeRequest>, JsonRejection>,
 ) -> Result<Json<DetokenizeResponse>, ApiError> {
     let Json(body) = body?;
-    check_model(&state, body.model.as_deref()).await?;
-    let tokenizer = state.chat.text().tokenizer();
+    check_model(&*state, body.model.as_deref()).await?;
+    let tokenizer = state.text_processor().tokenizer();
     let prompt = tokenizer
         .decode(&body.tokens, /* skip_special_tokens = */ false)
         .map_err(|error| text_request_error("detokenize failed", error.into()))?;

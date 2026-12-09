@@ -229,6 +229,59 @@ fn render_args_select_native_glm5_next() {
     );
 }
 
+/// `render` serves `/tokenize` and `/detokenize` without a token limit, so it
+/// refuses one at startup, as `serve` does.
+#[test]
+fn render_refuses_max_tokenize_tokens() {
+    let error = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen3-0.6B",
+        "--max-tokenize-tokens",
+        "4096",
+    ])
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("not implemented in Rust frontend yet"),
+        "{error}"
+    );
+}
+
+/// `serve` and `render` read the HTTP middleware flags the same way, like
+/// Python, which applies that middleware to every server role.
+#[test]
+fn serve_and_render_read_http_middleware_flags() {
+    let parse = |subcommand| {
+        let flags = [
+            "--api-key",
+            "secret",
+            "--allowed-origins",
+            r#"["http://a.com"]"#,
+            "--allow-credentials",
+            "--enable-request-id-headers",
+        ];
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        Cli::try_parse_from(args.chain(flags)).unwrap().command
+    };
+    let Command::Serve(serve) = parse("serve") else {
+        panic!("expected serve args");
+    };
+    let Command::Render(render) = parse("render") else {
+        panic!("expected render args");
+    };
+    let server = serve.to_server_config();
+    let render = render.into_config();
+
+    assert_eq!(render.api_keys, ["secret"]);
+    assert_eq!(render.api_keys, server.api_keys);
+    assert_eq!(render.cors.allow_origins, ["http://a.com"]);
+    assert!(render.cors.allow_credentials);
+    assert_eq!(render.cors, server.cors);
+    assert!(render.enable_request_id_headers);
+    assert!(server.api_server_options.enable_request_id_headers);
+    assert!(format!("{render:?}").contains("api_keys: [<redacted>; 1]"));
+}
+
 /// `serve`, `render` and the `--args-json` Python passes read the media flags
 /// into one access policy.
 #[test]
@@ -441,7 +494,6 @@ fn serve_args_forward_python_flags_with_separator() {
                         enable_prompt_tokens_details: false,
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
-                        enable_request_id_headers: false,
                         log_error_stack: None,
                         enable_scale_out: None,
                         tokens_only: false,
@@ -465,20 +517,23 @@ fn serve_args_forward_python_flags_with_separator() {
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
                         served_model_name: [],
-                        allowed_origins: JsonStringList(
-                            [],
-                        ),
-                        allowed_methods: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allowed_headers: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allow_credentials: false,
+                        http: HttpMiddlewareArgs {
+                            enable_request_id_headers: false,
+                            allowed_origins: JsonStringList(
+                                [],
+                            ),
+                            allowed_methods: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allowed_headers: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allow_credentials: false,
+                        },
                         disable_access_log: false,
                         disable_access_log_for_endpoints: None,
                         ssl: SslArgs {
@@ -3200,13 +3255,13 @@ fn serve_args_parse_cors_flags() {
         panic!("expected serve args");
     };
     assert_eq!(
-        serve.runtime.allowed_origins.0,
+        serve.runtime.http.allowed_origins.0,
         ["http://a.com", "http://b.com"]
     );
-    assert_eq!(serve.runtime.allowed_methods.0, ["GET", "POST"]);
-    assert!(serve.runtime.allow_credentials);
+    assert_eq!(serve.runtime.http.allowed_methods.0, ["GET", "POST"]);
+    assert!(serve.runtime.http.allow_credentials);
     // Unspecified lists keep the permissive default.
-    assert_eq!(serve.runtime.allowed_headers.0, ["*"]);
+    assert_eq!(serve.runtime.http.allowed_headers.0, ["*"]);
 }
 
 #[test]
@@ -3216,10 +3271,10 @@ fn serve_args_cors_defaults_restrict_origins() {
     let Command::Serve(serve) = cli.command else {
         panic!("expected serve args");
     };
-    assert!(serve.runtime.allowed_origins.0.is_empty());
-    assert_eq!(serve.runtime.allowed_methods.0, ["*"]);
-    assert_eq!(serve.runtime.allowed_headers.0, ["*"]);
-    assert!(!serve.runtime.allow_credentials);
+    assert!(serve.runtime.http.allowed_origins.0.is_empty());
+    assert_eq!(serve.runtime.http.allowed_methods.0, ["*"]);
+    assert_eq!(serve.runtime.http.allowed_headers.0, ["*"]);
+    assert!(!serve.runtime.http.allow_credentials);
 }
 
 #[test]
@@ -3242,10 +3297,10 @@ fn frontend_args_json_parses_cors_fields() {
         panic!("expected frontend args");
     };
     let runtime = args.read_args_json().unwrap();
-    assert_eq!(runtime.allowed_origins.0, ["http://a.com"]);
-    assert!(runtime.allow_credentials);
+    assert_eq!(runtime.http.allowed_origins.0, ["http://a.com"]);
+    assert!(runtime.http.allow_credentials);
     // Unspecified lists fall back to the permissive default via serde.
-    assert_eq!(runtime.allowed_methods.0, ["*"]);
+    assert_eq!(runtime.http.allowed_methods.0, ["*"]);
 }
 
 #[test]
@@ -4375,7 +4430,6 @@ fn serve_args_accept_handshake_aliases() {
                         enable_prompt_tokens_details: false,
                         enable_per_request_metrics: false,
                         enable_force_include_usage: false,
-                        enable_request_id_headers: false,
                         log_error_stack: None,
                         enable_scale_out: None,
                         tokens_only: false,
@@ -4399,20 +4453,23 @@ fn serve_args_accept_handshake_aliases() {
                         max_completion_prompts: None,
                         decisions_read_strategy: None,
                         served_model_name: [],
-                        allowed_origins: JsonStringList(
-                            [],
-                        ),
-                        allowed_methods: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allowed_headers: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allow_credentials: false,
+                        http: HttpMiddlewareArgs {
+                            enable_request_id_headers: false,
+                            allowed_origins: JsonStringList(
+                                [],
+                            ),
+                            allowed_methods: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allowed_headers: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allow_credentials: false,
+                        },
                         disable_access_log: false,
                         disable_access_log_for_endpoints: None,
                         ssl: SslArgs {

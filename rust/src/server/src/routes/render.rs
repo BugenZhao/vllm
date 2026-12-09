@@ -10,7 +10,7 @@ use axum::Router;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::from_fn;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,14 +20,15 @@ use vllm_text::TextRequest;
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
-use crate::middleware::request_body_layer;
-use crate::render::{RenderContext, RenderState};
+use crate::middleware::{self, request_body_layer};
+use crate::render::{HttpMiddleware, RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
 use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
 };
+use crate::routes::load::ServerLoadResponse;
 use crate::routes::openai::responses::prepare_responses_request;
 use crate::routes::openai::responses::types::ResponsesRequest;
 use crate::routes::openai::utils::types::{
@@ -37,14 +38,23 @@ use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
 };
+use crate::routes::version::VersionResponse;
 use crate::utils::{resolve_request_context, unix_timestamp};
 
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
-    Router::new()
+    let http = state.http.clone();
+    let router = Router::new()
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
         .route("/metrics", get(super::metrics::scrape))
+        .route("/load", get(load))
+        .route("/version", get(version))
+        .route("/tokenize", post(super::tokenize::tokenize::<RenderState>))
+        .route(
+            "/detokenize",
+            post(super::tokenize::detokenize::<RenderState>),
+        )
         .route("/v1/models", get(list_models))
         .route(
             "/v1/chat/completions/render",
@@ -61,7 +71,32 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         )
         .with_state(state)
         .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
-        .layer(from_fn(crate::middleware::track_http_metrics))
+        .layer(from_fn(crate::middleware::track_http_metrics));
+    with_http_middleware(router, http)
+}
+
+/// Wrap `router` in the HTTP middleware Python applies to every server role
+/// (`init_entrypoints_middleware`): CORS, API-key authentication and
+/// request-ID headers, layered in the same order as the main server.
+fn with_http_middleware(router: Router, http: HttpMiddleware) -> Router {
+    let HttpMiddleware {
+        cors,
+        api_keys,
+        enable_request_id_headers,
+    } = http;
+    let mut router = router
+        .layer(middleware::cors_layer(&cors))
+        .layer(from_fn(middleware::strip_cors_on_no_origin));
+    if api_keys.is_enabled() {
+        router = router.layer(from_fn_with_state(
+            api_keys,
+            middleware::authenticate_api_key,
+        ));
+    }
+    if enable_request_id_headers {
+        router = router.layer(from_fn(middleware::set_request_id_header));
+    }
+    router
 }
 
 async fn health() -> StatusCode {
@@ -75,6 +110,22 @@ async fn health_generate(
 ) -> Result<StatusCode, ApiError> {
     params?.0.timeout()?;
     Ok(StatusCode::OK)
+}
+
+/// A render server serves none of the routes `/load` counts, so its load is
+/// always 0, as on Python's render server.
+async fn load() -> Json<ServerLoadResponse> {
+    Json(ServerLoadResponse { server_load: 0 })
+}
+
+/// Without an engine to report its version, the render server reports the
+/// vLLM version it was built for (`vllm_build_info::VERSION`: a plain Cargo
+/// build reports its crate version instead).
+async fn version() -> Json<VersionResponse> {
+    Json(VersionResponse {
+        version: vllm_build_info::VERSION.to_owned(),
+        rust_frontend_version: vllm_build_info::VERSION,
+    })
 }
 
 /// Base cards carry `max_model_len` and `root` = model path; LoRA cards carry

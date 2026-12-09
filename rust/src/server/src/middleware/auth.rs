@@ -11,16 +11,44 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::state::{ApiKeyHash, AppState, hash_api_key};
+use sha2::{Digest as _, Sha256};
 
 const GUARDED_PREFIXES: &[&str] = &["/v1", "/v2", "/inference"];
+
+type ApiKeyHash = [u8; 32];
+
+fn hash_api_key(api_key: &str) -> ApiKeyHash {
+    Sha256::digest(api_key.as_bytes()).into()
+}
+
+/// SHA-256 hashes of the API keys accepted as bearer tokens for guarded routes.
+#[derive(Clone, Default)]
+pub(crate) struct ApiKeys(Arc<[ApiKeyHash]>);
+
+impl ApiKeys {
+    /// Hash the configured keys, ignoring empty ones.
+    pub(crate) fn new(api_keys: impl IntoIterator<Item = String>) -> Self {
+        Self(
+            api_keys
+                .into_iter()
+                .filter(|key| !key.is_empty())
+                .map(|key| hash_api_key(&key))
+                .collect(),
+        )
+    }
+
+    /// Whether any key is configured, so guarded routes need authentication.
+    pub(crate) fn is_enabled(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
 
 /// Authenticate guarded HTTP routes with an OpenAI-compatible bearer token.
 ///
 /// Mirrors Python `AuthenticationMiddleware`: OPTIONS requests and non-guarded
 /// helper endpoints such as `/health` are allowed through without a token.
-pub async fn authenticate_api_key(
-    State(state): State<Arc<AppState>>,
+pub(crate) async fn authenticate_api_key(
+    State(api_keys): State<ApiKeys>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -28,7 +56,7 @@ pub async fn authenticate_api_key(
         return next.run(req).await;
     }
 
-    if verify_token(req.headers().get(AUTHORIZATION), state.api_key_hashes()) {
+    if verify_token(req.headers().get(AUTHORIZATION), &api_keys.0) {
         return next.run(req).await;
     }
 
@@ -73,8 +101,7 @@ fn constant_time_eq(left: &ApiKeyHash, right: &ApiKeyHash) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::constant_time_eq;
-    use crate::state::hash_api_key;
+    use super::{constant_time_eq, hash_api_key};
 
     #[test]
     fn constant_time_eq_checks_sha256_digests() {

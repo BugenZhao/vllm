@@ -159,8 +159,8 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/messages", post(anthropic::messages))
         .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
-        .route("/tokenize", post(tokenize::tokenize))
-        .route("/detokenize", post(tokenize::detokenize));
+        .route("/tokenize", post(tokenize::tokenize::<AppState>))
+        .route("/detokenize", post(tokenize::detokenize::<AppState>));
 
     // Without a read strategy Python answers 501 too, so these routes give
     // Python's messages instead of pointing at the Python frontend.
@@ -310,7 +310,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
 
     let enable_request_id_headers = state.api_server_options.enable_request_id_headers;
     let log_error_stack = state.api_server_options.log_error_stack;
-    let enable_api_key_auth = state.has_api_keys();
+    let api_keys = state.api_keys().clone();
     let enable_access_log = state.access_log.enabled;
     let mut router = router
         .with_state(state.clone())
@@ -330,9 +330,9 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         router = router.layer(from_fn(middleware::log_error_response));
     }
 
-    if enable_api_key_auth {
+    if api_keys.is_enabled() {
         router = router.layer(from_fn_with_state(
-            state.clone(),
+            api_keys,
             middleware::authenticate_api_key,
         ));
     }

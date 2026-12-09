@@ -11,7 +11,7 @@ use crate::state::AppState;
 
 #[derive(Serialize)]
 pub(crate) struct ServerLoadResponse {
-    server_load: u64,
+    pub(crate) server_load: u64,
 }
 
 pub async fn load(State(state): State<Arc<AppState>>) -> Json<ServerLoadResponse> {

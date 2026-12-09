@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
+use educe::Educe;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -17,7 +18,9 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 
+use crate::config::{CorsConfig, fmt_redacted_api_keys};
 use crate::lora::{LoraModelResolution, check_lora_module};
+use crate::middleware::ApiKeys;
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 use crate::{
@@ -27,7 +30,8 @@ use crate::{
 };
 
 /// Configuration for the engine-free text rendering server.
-#[derive(Debug)]
+#[derive(Educe)]
+#[educe(Debug)]
 pub struct RenderConfig {
     pub model: String,
     pub revision: Option<String>,
@@ -73,6 +77,13 @@ pub struct RenderConfig {
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
     pub tls: Option<TlsConfig>,
+    /// CORS settings applied to every HTTP response.
+    pub cors: CorsConfig,
+    /// API keys accepted as bearer tokens for guarded routes.
+    #[educe(Debug(method(fmt_redacted_api_keys)))]
+    pub api_keys: Vec<String>,
+    /// Add an `X-Request-Id` header to every response.
+    pub enable_request_id_headers: bool,
 }
 
 impl RenderConfig {
@@ -87,6 +98,7 @@ impl RenderConfig {
         if let Some(tls) = &self.tls {
             tls.validate()?;
         }
+        self.cors.validate()?;
         Ok(())
     }
 }
@@ -110,6 +122,16 @@ pub(crate) struct RenderState {
     pub(crate) text: TextRequestProcessor,
     pub(crate) chat: ChatRequestProcessor,
     pub(crate) lora_modules: Vec<LoraModulePath>,
+    pub(crate) http: HttpMiddleware,
+}
+
+/// HTTP middleware settings Python applies to every server role
+/// (`init_entrypoints_middleware`).
+#[derive(Clone, Default)]
+pub(crate) struct HttpMiddleware {
+    pub(crate) cors: CorsConfig,
+    pub(crate) api_keys: ApiKeys,
+    pub(crate) enable_request_id_headers: bool,
 }
 
 impl RenderState {
@@ -124,6 +146,9 @@ impl RenderState {
 pub(crate) trait RenderContext: Send + Sync + 'static {
     fn chat_processor(&self) -> &ChatRequestProcessor;
     fn text_processor(&self) -> &TextRequestProcessor;
+    /// The model context length, or `None` on a render server started
+    /// without `--max-model-len`.
+    fn max_model_len(&self) -> Option<u32>;
     /// Resolve the requested model against the served models and LoRA adapters.
     fn resolve_model(
         &self,
@@ -140,6 +165,10 @@ impl RenderContext for AppState {
         self.chat.text().request_processor()
     }
 
+    fn max_model_len(&self) -> Option<u32> {
+        Some(self.llm().info().max_model_len)
+    }
+
     async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
         self.resolve_model_with_loras(model).await
     }
@@ -152,6 +181,10 @@ impl RenderContext for RenderState {
 
     fn text_processor(&self) -> &TextRequestProcessor {
         &self.text
+    }
+
+    fn max_model_len(&self) -> Option<u32> {
+        self.max_model_len
     }
 
     /// Accept LoRA adapter names as the model, like Python. Rendering does not
@@ -246,6 +279,11 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
         text,
         chat,
         lora_modules: config.lora_modules.clone(),
+        http: HttpMiddleware {
+            cors: config.cors.clone(),
+            api_keys: ApiKeys::new(config.api_keys.clone()),
+            enable_request_id_headers: config.enable_request_id_headers,
+        },
     }))
 }
 
@@ -356,6 +394,9 @@ mod tests {
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
             tls: None,
+            cors: Default::default(),
+            api_keys: Vec::new(),
+            enable_request_id_headers: false,
         }
     }
 
