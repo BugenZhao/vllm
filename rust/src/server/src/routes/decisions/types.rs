@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{ApiError, invalid_request};
 
@@ -33,6 +33,8 @@ pub struct DecisionRequest {
     /// vLLM extension: joint reads, diffusion models only.
     #[serde(default)]
     pub joint: bool,
+    /// vLLM extension: options of the model's read strategy.
+    pub read_kwargs: Option<Map<String, Value>>,
     /// Salt for prefix cache isolation, applied to every read.
     pub cache_salt: Option<String>,
 }

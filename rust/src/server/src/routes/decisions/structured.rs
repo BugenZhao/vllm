@@ -34,6 +34,8 @@ pub struct StructuredDecisionRequest {
     pub audio: Option<Vec<String>>,
     pub videos: Option<Vec<String>>,
     pub chat_template_kwargs: Option<HashMap<String, Value>>,
+    /// Options of the model's read strategy.
+    pub read_kwargs: Option<Map<String, Value>>,
     /// Answer the questions jointly; diffusion models only.
     #[serde(default)]
     pub joint: bool,
