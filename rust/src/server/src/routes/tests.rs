@@ -2757,6 +2757,31 @@ async fn render_server_applies_http_middleware() {
     "#]].assert_debug_eq(&seen);
 }
 
+/// Like Python's render server, `/load` reports no load (render serves none
+/// of the counted routes) and `/version` the vLLM version it was built for.
+#[tokio::test]
+async fn render_server_answers_load_and_version() {
+    let mut app = test_render_app();
+    let mut bodies = Vec::new();
+    for uri in ["/load", "/version"] {
+        let response = app
+            .call(Request::builder().uri(uri).body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        bodies.push(serde_json::from_slice::<serde_json::Value>(&body).expect("json body"));
+    }
+    assert_eq!(bodies[0], json!({"server_load": 0}));
+    assert_eq!(
+        bodies[1],
+        json!({
+            "version": vllm_build_info::VERSION,
+            "rust_frontend_version": vllm_build_info::VERSION,
+        })
+    );
+}
+
 #[tokio::test]
 async fn render_chat_returns_generate_request_with_header_request_id() {
     let mut app = test_render_app();

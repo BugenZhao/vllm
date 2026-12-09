@@ -28,6 +28,7 @@ use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
 };
+use crate::routes::load::ServerLoadResponse;
 use crate::routes::openai::responses::prepare_responses_request;
 use crate::routes::openai::responses::types::ResponsesRequest;
 use crate::routes::openai::utils::types::{
@@ -37,6 +38,7 @@ use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
     ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
 };
+use crate::routes::version::VersionResponse;
 use crate::utils::{resolve_request_context, unix_timestamp};
 
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
@@ -46,6 +48,8 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route("/health_generate", get(health_generate))
         .route("/ping", get(health).post(health))
         .route("/metrics", get(super::metrics::scrape))
+        .route("/load", get(load))
+        .route("/version", get(version))
         .route("/v1/models", get(list_models))
         .route(
             "/v1/chat/completions/render",
@@ -101,6 +105,22 @@ async fn health_generate(
 ) -> Result<StatusCode, ApiError> {
     params?.0.timeout()?;
     Ok(StatusCode::OK)
+}
+
+/// A render server serves none of the routes `/load` counts, so its load is
+/// always 0, as on Python's render server.
+async fn load() -> Json<ServerLoadResponse> {
+    Json(ServerLoadResponse { server_load: 0 })
+}
+
+/// Without an engine to report its version, the render server reports the
+/// vLLM version it was built for (`vllm_build_info::VERSION`: a plain Cargo
+/// build reports its crate version instead).
+async fn version() -> Json<VersionResponse> {
+    Json(VersionResponse {
+        version: vllm_build_info::VERSION.to_owned(),
+        rust_frontend_version: vllm_build_info::VERSION,
+    })
 }
 
 /// Base cards carry `max_model_len` and `root` = model path; LoRA cards carry
