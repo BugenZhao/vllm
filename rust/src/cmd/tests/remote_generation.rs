@@ -273,9 +273,11 @@ async fn remote_engine_gets_kv_event_address_only_with_grpc() -> Result<()> {
         model.join("config.json"),
         r#"{"model_type":"qwen3","vocab_size":128}"#,
     )?;
-    let socket = model.join("frontend.sock");
 
     for grpc_enabled in [false, true] {
+        // A killed frontend leaves its socket file behind, which the next bind
+        // refuses, as in Python.
+        let socket = model.join(format!("frontend-{grpc_enabled}.sock"));
         let handshake_port = allocate_handshake_port("127.0.0.1")?.to_string();
         let mut args = vec![
             "--data-parallel-size-local",
