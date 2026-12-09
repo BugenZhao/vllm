@@ -29,14 +29,10 @@ pub struct HttpMiddlewareArgs {
     pub enable_request_id_headers: bool,
 
     /// If provided, the server will require one of these keys to be presented
-    /// in the Authorization header.
+    /// in the Authorization header; repeat the flag for several keys. Like
+    /// Python, `VLLM_API_KEY` sets a single key.
     #[educe(Debug(ignore))]
-    #[arg(
-        long,
-        env = "VLLM_API_KEY",
-        hide_env_values = true,
-        value_delimiter = ' '
-    )]
+    #[arg(long, env = "VLLM_API_KEY", hide_env_values = true)]
     #[serde_as(as = "DefaultOnNull<OneOrMany<_>>")]
     #[serde(default)]
     pub api_key: Vec<String>,
