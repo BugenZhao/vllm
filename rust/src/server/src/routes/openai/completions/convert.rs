@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
+use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use vllm_chat::ChatRequestProcessor;
 use vllm_text::{
@@ -233,6 +235,7 @@ pub(super) fn prepare_completion_request(
             };
             if batched {
                 text_request.request_id = format!("{request_id}-{index}");
+                suffix_prompt_transfer_id(&mut text_request.sampling_params.vllm_xargs, index);
             }
             let echo = completion_echo_text(
                 &mut text_request,
@@ -261,6 +264,21 @@ pub(super) fn prepare_completion_request(
         },
         prompts,
     })
+}
+
+/// Give one prompt of a batch its own `kv_transfer_params.transfer_id`, like
+/// Python, so the P/D connector pairs each prefill with its own decode instead
+/// of every prompt of the batch sharing the router's ID.
+fn suffix_prompt_transfer_id(xargs: &mut Option<HashMap<String, Value>>, index: usize) {
+    // The NIXL push connector reads only a non-empty string ID.
+    if let Some(Value::String(transfer_id)) = xargs
+        .as_mut()
+        .and_then(|xargs| xargs.get_mut("kv_transfer_params"))
+        .and_then(|params| params.get_mut("transfer_id"))
+        && !transfer_id.is_empty()
+    {
+        *transfer_id = format!("{transfer_id}-{index}");
+    }
 }
 
 /// Render each text prompt with the completion `suffix` into the model's
@@ -1019,6 +1037,45 @@ mod tests {
         )
         .expect("prepare");
         assert_eq!(prepared.text_request().session_id, None);
+    }
+
+    #[test]
+    fn prepare_completion_request_gives_each_batched_prompt_its_own_transfer_id() {
+        for (prompt, expected) in [
+            (json!("Test prompt"), vec!["xfer-1"]),
+            (json!(["A", "B"]), vec!["xfer-1-0", "xfer-1-1"]),
+        ] {
+            let request: CompletionRequest = serde_json::from_value(json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "prompt": prompt,
+                "max_tokens": 1,
+                "kv_transfer_params": {"transfer_id": "xfer-1", "do_remote_decode": true},
+            }))
+            .expect("parse request");
+
+            let prepared = prepare_completion_request(
+                request,
+                &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
+                ResolvedRequestContext::default(),
+                &test_processors(),
+            )
+            .expect("prepare");
+
+            let params: Vec<_> = prepared
+                .prompts
+                .iter()
+                .map(|prompt| {
+                    prompt.text_request.sampling_params.vllm_xargs.as_ref().unwrap()
+                        ["kv_transfer_params"]
+                        .clone()
+                })
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|id| json!({"transfer_id": id, "do_remote_decode": true}))
+                .collect();
+            assert_eq!(params, expected);
+        }
     }
 
     #[test]

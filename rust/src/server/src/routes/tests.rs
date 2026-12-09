@@ -2837,6 +2837,7 @@ async fn render_completion_returns_one_generate_request_per_prompt() {
                         "request_id": "body-req",
                         "model": "render-model",
                         "prompt": ["ab", "cde"],
+                        "kv_transfer_params": {"transfer_id": "xfer-1"},
                     })
                     .to_string(),
                 ))
@@ -2850,16 +2851,32 @@ async fn render_completion_returns_one_generate_request_per_prompt() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
 
     // Like Python, the prompt index is appended to the request ID of a batch.
+    // Unlike Python's render, also to the transfer ID, as on `/v1/completions`:
+    // each generate request runs on its own and needs its own P/D pairing.
     let requests = json.as_array().expect("generate requests");
     let requests = requests
         .iter()
-        .map(|request| (&request["request_id"], &request["token_ids"]))
+        .map(|request| {
+            (
+                &request["request_id"],
+                &request["token_ids"],
+                &request["kv_transfer_params"]["transfer_id"],
+            )
+        })
         .collect::<Vec<_>>();
     assert_eq!(
         requests,
         [
-            (&json!("cmpl-body-req-0"), &json!([256, 97, 98])),
-            (&json!("cmpl-body-req-1"), &json!([256, 99, 100, 101])),
+            (
+                &json!("cmpl-body-req-0"),
+                &json!([256, 97, 98]),
+                &json!("xfer-1-0")
+            ),
+            (
+                &json!("cmpl-body-req-1"),
+                &json!([256, 99, 100, 101]),
+                &json!("xfer-1-1")
+            ),
         ]
     );
 }
