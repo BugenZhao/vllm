@@ -1328,7 +1328,7 @@ async fn structs_are_not_read_from_arrays() {
         /v1/chat/completions: 400 Bad Request "body.messages.0"
         /v1/chat/completions: 400 Bad Request "body.repetition_detection"
         /v1/completions: 400 Bad Request "body.repetition_detection"
-        /inference/v1/generate: 404 Not Found "model"
+        /inference/v1/generate: 400 Bad Request "body.sampling_params"
         /v1/messages: 400 Bad Request message String("Failed to deserialize the JSON body into the target type: output_config: invalid type: sequence, expected struct OutputConfig at line 1 column 106")
         /v1/messages/render: 400 Bad Request "body.output_config"
         /v1/completions/render: 400 Bad Request "structured_outputs"

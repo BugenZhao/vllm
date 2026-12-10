@@ -49,7 +49,7 @@ pub struct GenerateSamplingParams {
     /// `--enable-trace-replay` in Python. Not supported.
     pub trace_decode_token_ids: Option<Vec<u32>>,
     /// The supported sampling parameters, lowered to the engine.
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "crate::utils::json::objects_only")]
     pub inner: SamplingParams,
 }
 
