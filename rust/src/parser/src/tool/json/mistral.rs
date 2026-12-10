@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use rand::distr::{Alphanumeric, SampleString as _};
 use serde_json::Value;
 use vllm_tokenizer::DecodedText;
 use xgrammar_structural_tag::NormalizedToolChoice;
@@ -9,7 +10,7 @@ use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam, functi
 
 use super::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
 use crate::output_grammar::{self, OutputGrammarContext, normalize_tool_choice};
-use crate::tool::{Result, Tool, ToolParser, ToolParserContext, ToolParserOutput};
+use crate::tool::{Result, Tool, ToolParser, ToolParserContext, ToolParserEvent, ToolParserOutput};
 
 /// The control token that starts the call array.
 const TOOL_CALLS: &str = "[TOOL_CALLS]";
@@ -39,8 +40,15 @@ const MISTRAL_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
 ///
 /// Arguments are already OpenAI-style JSON text, so they are streamed as raw
 /// argument deltas without schema conversion or JSON normalization.
+///
+/// The chat template renders each history call's ID and accepts only 9
+/// alphanumeric characters, so every call gets such an ID here, like Python's
+/// `MistralToolCall.generate_random_id`; the model's own `"id"` member arrives
+/// after the arguments, too late for the call's first delta.
 pub(crate) struct MistralJsonArrayToolParser {
     inner: JsonToolCallParser,
+    /// The ID of each call so far, by tool index.
+    call_ids: Vec<String>,
 }
 
 impl MistralJsonArrayToolParser {
@@ -48,6 +56,19 @@ impl MistralJsonArrayToolParser {
     fn new(_tools: &[Tool]) -> Self {
         Self {
             inner: JsonToolCallParser::new(MISTRAL_CONFIG),
+            call_ids: Vec::new(),
+        }
+    }
+
+    /// Give each call that `output` starts an ID.
+    fn assign_call_ids(&mut self, output: &ToolParserOutput) {
+        for event in &output.events {
+            if let ToolParserEvent::ToolCall(call) = event
+                && call.name.is_some()
+                && call.tool_index == self.call_ids.len()
+            {
+                self.call_ids.push(Alphanumeric.sample_string(&mut rand::rng(), 9));
+            }
         }
     }
 
@@ -100,15 +121,24 @@ impl ToolParser for MistralJsonArrayToolParser {
         }))
     }
 
+    fn tool_call_id(&self, tool_index: usize) -> Option<&str> {
+        self.call_ids.get(tool_index).map(String::as_str)
+    }
+
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
-        self.inner.parse_into(chunk, output)
+        let result = self.inner.parse_into(chunk, output);
+        // Calls committed before a parse error stand, so they need IDs too.
+        self.assign_call_ids(output);
+        result
     }
 
     fn finish(&mut self) -> Result<ToolParserOutput> {
+        self.call_ids.clear();
         self.inner.finish()
     }
 
     fn reset(&mut self) -> String {
+        self.call_ids.clear();
         self.inner.reset()
     }
 }
@@ -132,6 +162,7 @@ fn call_tag(tool: &FunctionToolParam) -> TagFormat {
 mod tests {
     use expect_test::expect;
     use thiserror_ext::AsReport;
+    use vllm_tokenizer::DecodedText;
     use xgrammar_structural_tag::ToolChoice;
 
     use super::MistralJsonArrayToolParser;
@@ -446,6 +477,37 @@ mod tests {
                       optional /, "id": "[0-9A-Za-z]{9}"/
         "#]]
         .assert_eq(&call_grammar(ToolChoice::auto(), ToolStrictLevel::Function, false).unwrap());
+    }
+
+    /// The chat template accepts only 9 alphanumeric characters as a call ID,
+    /// so every call gets such an ID, also one committed before a later call
+    /// fails to parse.
+    #[test]
+    fn mistral_assigns_nine_character_call_ids() {
+        for (completion, calls) in [
+            (
+                r#"[TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Tokyo"}}, {"name": "add", "arguments": {"x": 1}}]"#,
+                2,
+            ),
+            (
+                r#"[TOOL_CALLS] [{"name": "get_weather", "arguments": {"city": "Tokyo"}}, {"arguments": {}}]"#,
+                1,
+            ),
+        ] {
+            let mut parser = MistralJsonArrayToolParser::new(&test_tools());
+            let mut output = ToolParserOutput::default();
+            let result = parser.parse_into(DecodedText::unattributed(completion), &mut output);
+            assert_eq!(result.is_err(), calls == 1, "{completion}");
+
+            let ids: Vec<&str> =
+                (0..calls).map(|index| parser.tool_call_id(index).unwrap()).collect();
+            for id in &ids {
+                assert_eq!(id.len(), 9, "{id:?}");
+                assert!(id.chars().all(|c| c.is_ascii_alphanumeric()), "{id:?}");
+            }
+            assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{ids:?}");
+            assert_eq!(parser.tool_call_id(calls), None);
+        }
     }
 
     #[test]
