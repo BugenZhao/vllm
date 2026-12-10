@@ -7,6 +7,7 @@ use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use crate::error::{ApiError, bail_invalid_request};
+use crate::utils::json::objects_only;
 
 /// JSON schema specification nested inside a `json_schema` response format.
 ///
@@ -57,7 +58,7 @@ pub enum ResponseFormat {
 fn deserialize_structured_outputs(
     raw: &serde_json::Value,
 ) -> Result<StructuredOutputsParams, ApiError> {
-    serde_json::from_value(raw.clone()).map_err(|e| {
+    objects_only(raw.clone()).map_err(|e: serde_json::Error| {
         ApiError::invalid_request(
             format!("invalid structured_outputs: {e}"),
             Some("structured_outputs"),

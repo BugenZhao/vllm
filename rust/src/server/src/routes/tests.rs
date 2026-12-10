@@ -1224,6 +1224,119 @@ async fn malformed_fields_are_located_through_flattened_members() {
     }
 }
 
+/// Like Pydantic, a JSON array is not read as an object: a struct field given
+/// an array is rejected at the array, on every route and inside members read
+/// through a `#[serde(flatten)]` wrapper, rather than read by field position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn structs_are_not_read_from_arrays() {
+    let (mut app, _engine_task) = test_app().await;
+    // An unknown model, so a body the reader accepts fails before the engine.
+    let chat = json!({
+        "model": "unknown",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+    });
+    let completion = json!({"model": "unknown", "prompt": "hi", "max_tokens": 1});
+    let generate = json!({
+        "model": "unknown",
+        "token_ids": [1, 2],
+        "sampling_params": {"max_tokens": 1},
+    });
+    let messages = json!({
+        "model": "unknown",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let render_completion = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "prompt": "hi"});
+    let with = |base: &serde_json::Value, pointer: &str, value: serde_json::Value| {
+        let (parent, key) = pointer.rsplit_once('/').expect("pointer");
+        let mut body = base.clone();
+        body.pointer_mut(parent).expect("field parent")[key] = value;
+        body
+    };
+    let cases = [
+        (
+            "/v1/chat/completions",
+            with(&chat, "/tools", json!([["function", {"name": "f"}, null]])),
+        ),
+        (
+            "/v1/chat/completions",
+            with(&chat, "/tools", json!([[null, 42]])),
+        ),
+        (
+            "/v1/chat/completions",
+            with(&chat, "/messages", json!([["user", "hi", null]])),
+        ),
+        (
+            "/v1/chat/completions",
+            with(&chat, "/repetition_detection", json!([4, 1, 3])),
+        ),
+        (
+            "/v1/completions",
+            with(&completion, "/repetition_detection", json!([4, 1, 3])),
+        ),
+        (
+            "/inference/v1/generate",
+            with(
+                &generate,
+                "/sampling_params/repetition_detection",
+                json!([4, 1, 3]),
+            ),
+        ),
+        (
+            "/v1/messages",
+            with(&messages, "/output_config", json!([null, null])),
+        ),
+        (
+            "/v1/messages/render",
+            with(&messages, "/output_config", json!([null, null])),
+        ),
+        // Values read after the body: render routes reach the conversion.
+        (
+            "/v1/completions/render",
+            with(
+                &render_completion,
+                "/structured_outputs",
+                json!([null, "[ab]+", null, null, null, false, false, null, null]),
+            ),
+        ),
+        // `/tokenize` dispatches on a buffered body.
+        ("/tokenize", json!([null, "hi", true, false])),
+        (
+            "/tokenize",
+            with(&chat, "/messages", json!([["user", "hi", null]])),
+        ),
+        (
+            "/tokenize",
+            with(&chat, "/tools", json!([["function", {"name": "f"}, null]])),
+        ),
+    ];
+    let mut located = Vec::new();
+    for (route, body) in cases {
+        let (status, json) = post_json_text(&mut app, route, body.to_string()).await;
+        let error = &json["error"];
+        let location = match error.get("param") {
+            Some(param) => param.to_string(),
+            None => format!("message {:?}", error["message"]),
+        };
+        located.push(format!("{route}: {status} {location}"));
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions: 400 Bad Request "body.tools.0"
+        /v1/chat/completions: 400 Bad Request "body.tools.0"
+        /v1/chat/completions: 400 Bad Request "body.messages.0"
+        /v1/chat/completions: 400 Bad Request "body.repetition_detection"
+        /v1/completions: 400 Bad Request "body.repetition_detection"
+        /inference/v1/generate: 404 Not Found "model"
+        /v1/messages: 400 Bad Request message String("Failed to deserialize the JSON body into the target type: output_config: invalid type: sequence, expected struct OutputConfig at line 1 column 106")
+        /v1/messages/render: 400 Bad Request "body.output_config"
+        /v1/completions/render: 400 Bad Request "structured_outputs"
+        /tokenize: 400 Bad Request null
+        /tokenize: 400 Bad Request "body.messages.0"
+        /tokenize: 400 Bad Request "body.tools.0""#]].assert_eq(&located.join("\n"));
+}
+
 /// Like Python and OpenAI, a function tool's `parameters` must be a JSON
 /// object (or `null`) on chat and Responses, for every model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

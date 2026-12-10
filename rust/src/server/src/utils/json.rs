@@ -11,7 +11,10 @@
 //! error inside the member is located at the enclosing object. [`flattened`]
 //! tracks the member's read itself. Serde errors carry only a message, so it
 //! records the path in a thread-local, which [`Json::from_bytes`] reads right
-//! after the deserialization that failed.
+//! after the deserialization that failed. Both read through [`ObjectsOnly`],
+//! so a struct is never read from an array.
+
+mod objects_only;
 
 use std::cell::RefCell;
 
@@ -24,6 +27,7 @@ use itertools::Itertools as _;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use self::objects_only::ObjectsOnly;
 use crate::error::ApiError;
 
 /// JSON request and response bodies, like [`axum::Json`].
@@ -39,7 +43,8 @@ impl<T: DeserializeOwned> Json<T> {
         use serde_json::error::Category;
 
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let value = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+        let objects_only = ObjectsOnly(&mut deserializer);
+        let value = serde_path_to_error::deserialize(objects_only).map_err(|error| {
             let path = path_segments(error.path())
                 .chain(FLATTENED_ERROR_PATH.take().into_iter().flatten())
                 .join(".");
@@ -118,7 +123,8 @@ thread_local! {
 }
 
 /// Deserialize a `#[serde(flatten)]` member, recording the path of an error
-/// in it for [`Json::from_bytes`]. Use as
+/// in it for [`Json::from_bytes`]; also a value a custom `Deserialize` buffers
+/// to dispatch on, which Serde's tracking does not see either. Use as
 /// `#[serde(flatten, deserialize_with = "crate::utils::json::flattened")]` on
 /// a member whose errors fail the whole read, so that [`Json::from_bytes`]
 /// takes every record (not one an untagged enum may catch, which would leave
@@ -128,7 +134,7 @@ where
     D: Deserializer<'de>,
     M: Deserialize<'de>,
 {
-    serde_path_to_error::deserialize(deserializer).map_err(|error| {
+    serde_path_to_error::deserialize(ObjectsOnly(deserializer)).map_err(|error| {
         let mut path: Vec<String> = path_segments(error.path()).collect();
         FLATTENED_ERROR_PATH.with_borrow_mut(|last| {
             // Recorded by a member flattened inside this one, whose path
@@ -138,6 +144,17 @@ where
         });
         error.into_inner()
     })
+}
+
+/// Deserialize with the [`ObjectsOnly`] rule where [`Json`] does not reach: a
+/// value our code buffers and reads later, or a `#[serde(flatten)]` member
+/// whose errors stay located at the member.
+pub(crate) fn objects_only<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(ObjectsOnly(deserializer))
 }
 
 /// The keys and indices of a deserialization path, as Python's `loc` names
@@ -172,6 +189,8 @@ mod tests {
         stream_interval: Option<NonZeroU32>,
         mode: Option<Mode>,
         tool_choice: Option<ToolChoice>,
+        options: Option<Options>,
+        pair: Option<(u32, u32)>,
         #[serde(flatten)]
         unlocated: Unlocated,
     }
@@ -181,6 +200,7 @@ mod tests {
     struct Input {
         model: String,
         stop: Option<Vec<String>>,
+        input_options: Option<Options>,
         #[serde(flatten, deserialize_with = "flattened")]
         sampling: Sampling,
     }
@@ -189,6 +209,12 @@ mod tests {
     #[expect(dead_code)]
     struct Sampling {
         temperature: Option<f32>,
+    }
+
+    #[derive(Deserialize)]
+    #[expect(dead_code)]
+    struct Options {
+        limit: u32,
     }
 
     #[derive(Deserialize)]
@@ -255,6 +281,14 @@ mod tests {
             r#"{"model": "m", "max_tokens": "1"}"#,
             r#"{"model": "m", "max_tokens": 1, "stream_interval": 0}"#,
             r#"{"model": "m", "max_tokens": 1, "mode": {"Nested": {"limit": "bad"}}}"#,
+            // A struct is read from an object only, not from an array by
+            // field position, also inside a flattened member and for a struct
+            // variant; a tuple still reads an array.
+            r#"{"model": "m", "max_tokens": 1, "options": {"limit": 1}, "pair": [1, 2]}"#,
+            r#"{"model": "m", "max_tokens": 1, "options": [1]}"#,
+            r#"{"model": "m", "max_tokens": 1, "options": ["bad"]}"#,
+            r#"{"model": "m", "max_tokens": 1, "input_options": [1]}"#,
+            r#"{"model": "m", "max_tokens": 1, "mode": {"Nested": [1]}}"#,
             // A member flattened without `flattened` is not located.
             r#"{"model": "m", "max_tokens": 1, "extra": "bad"}"#,
             // Errors with no field.
@@ -283,6 +317,16 @@ mod tests {
               400 Bad Request param=Some("body.stream_interval"): Failed to deserialize the JSON body into the target type: stream_interval: invalid value: integer `0`, expected a nonzero u32 at line 1 column 52
             {"model": "m", "max_tokens": 1, "mode": {"Nested": {"limit": "bad"}}}
               400 Bad Request param=Some("body.mode.limit"): Failed to deserialize the JSON body into the target type: mode.limit: invalid type: string "bad", expected u32 at line 1 column 66
+            {"model": "m", "max_tokens": 1, "options": {"limit": 1}, "pair": [1, 2]}
+              ok
+            {"model": "m", "max_tokens": 1, "options": [1]}
+              400 Bad Request param=Some("body.options"): Failed to deserialize the JSON body into the target type: options: invalid type: sequence, expected struct Options at line 1 column 44
+            {"model": "m", "max_tokens": 1, "options": ["bad"]}
+              400 Bad Request param=Some("body.options"): Failed to deserialize the JSON body into the target type: options: invalid type: sequence, expected struct Options at line 1 column 44
+            {"model": "m", "max_tokens": 1, "input_options": [1]}
+              400 Bad Request param=Some("body.input_options"): Failed to deserialize the JSON body into the target type: input_options: invalid type: sequence, expected struct Options at line 1 column 53
+            {"model": "m", "max_tokens": 1, "mode": {"Nested": [1]}}
+              400 Bad Request param=Some("body.mode"): Failed to deserialize the JSON body into the target type: mode: invalid type: sequence, expected struct variant Mode::Nested at line 1 column 52
             {"model": "m", "max_tokens": 1, "extra": "bad"}
               400 Bad Request param=None: Failed to deserialize the JSON body into the target type: invalid type: string "bad", expected u32 at line 1 column 47
             {"max_tokens": 1}

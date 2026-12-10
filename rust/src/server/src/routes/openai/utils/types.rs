@@ -728,6 +728,14 @@ impl<'de> Deserialize<'de> for ChatMessage {
         D: Deserializer<'de>,
     {
         let mut value = Value::deserialize(deserializer)?;
+        // The role-tagged read below also takes `[role, fields...]`; a message
+        // is an object, as in Python.
+        if value.is_array() {
+            return Err(de::Error::invalid_type(
+                de::Unexpected::Seq,
+                &"a message object",
+            ));
+        }
         normalize_reasoning_aliases(&mut value);
         let is_custom = value
             .get("role")

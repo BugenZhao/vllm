@@ -17,6 +17,7 @@ use crate::routes::openai::chat_completions::convert::{
 };
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{ChatMessage, ReasoningEffort, Tool, default_true};
+use crate::utils::json::flattened;
 
 /// `POST /tokenize` body: a JSON object whose `messages` is a list parses as the
 /// chat variant; any other as the completion variant.
@@ -33,9 +34,9 @@ impl<'de> Deserialize<'de> for TokenizeRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         let request = if value.get("messages").is_some_and(Value::is_array) {
-            TokenizeChatRequest::deserialize(value).map(Self::Chat)
+            flattened(value).map(Self::Chat)
         } else {
-            TokenizeCompletionRequest::deserialize(value).map(Self::Completion)
+            flattened(value).map(Self::Completion)
         };
         request.map_err(de::Error::custom)
     }

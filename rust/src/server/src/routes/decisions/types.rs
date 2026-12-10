@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::error::{ApiError, invalid_request};
+use crate::utils::json::objects_only;
 
 /// `ShortText` of the Python protocol, in characters.
 const MAX_SHORT_TEXT: usize = 1_048_576;
@@ -155,7 +156,7 @@ impl TryFrom<Value> for DecisionInput {
             return Err("Decisions supports text input only; images are not supported".to_owned());
         }
         let messages = (messages.into_iter())
-            .map(serde_json::from_value::<InputMessage>)
+            .map(objects_only::<_, InputMessage>)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         let mut paragraphs = Vec::with_capacity(messages.len());
@@ -393,6 +394,11 @@ mod tests {
         );
         assert!(input(json!([{"role": "assistant", "content": "x"}])).is_err());
         assert!(input(json!([{"role": "user", "content": "x", "extra": 1}])).is_err());
+        // Like Python, a message is an object, not its fields by position.
+        assert_eq!(
+            input(json!([["user", "x", "message"]])).unwrap_err(),
+            "invalid type: sequence, expected struct InputMessage"
+        );
     }
 
     #[test]
