@@ -347,8 +347,12 @@ async fn responses_event_stream(
     let mut delta_log = log_outputs.logs_deltas().then(|| StreamDeltaLog::new(log_outputs));
     let mut terminal = None;
     while let Some(next) = stream.next().await {
+        let next = next.map_err(|error| error.to_report_string()).and_then(|event| {
+            let item_events = items.on_event(&event).map_err(|error| format!("{error:?}"))?;
+            Ok((event, item_events))
+        });
         match next {
-            Ok(event) => {
+            Ok((event, item_events)) => {
                 match &event {
                     ChatEvent::LogprobsDelta { token_ids, .. } => {
                         if let Some(delta_log) = delta_log.as_mut() {
@@ -374,26 +378,6 @@ async fn responses_event_stream(
                     }
                     _ => {}
                 }
-                let item_events = match items.on_event(&event) {
-                    Ok(events) => events,
-                    Err(error) => {
-                        error!(?error, "failed to format response logprobs");
-                        for event in items.on_stream_end(None) {
-                            y.yield_ok(event).await;
-                        }
-                        let failed = failed_response(
-                            response,
-                            items.into_output_items(),
-                            "Failed to format output logprobs.",
-                            None,
-                        );
-                        y.yield_ok(ResponseStreamEvent::Failed {
-                            response: Arc::new(failed),
-                        })
-                        .await;
-                        return Ok(());
-                    }
-                };
                 for event in item_events {
                     // Record each delta as its frame is yielded to the
                     // response body: one chat event can become several frames,
@@ -409,7 +393,7 @@ async fn responses_event_stream(
                 }
             }
             Err(error) => {
-                error!(error = %error.as_report(), "responses stream failed");
+                error!(%error, "responses stream failed");
                 for event in items.on_stream_end(None) {
                     y.yield_ok(event).await;
                 }

@@ -21,11 +21,12 @@ use vllm_chat::{
 
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
-    AssistantRole, ResponseItemStatus, ResponseLogprob, ResponseOutputContentPart,
-    ResponseOutputItem, ResponseTopLogprob, ResponsesResponse, TextPart,
+    AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
+    ResponsesResponse, TextPart,
 };
 use crate::error::ApiError;
 use crate::routes::openai::utils::logprobs::decoded_logprobs_to_openai_chat;
+use crate::routes::openai::utils::types::ChatLogProbsContent;
 
 /// The streaming schema omits the byte arrays present on completed content parts.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -41,8 +42,8 @@ struct ResponseStreamTopLogprob {
     logprob: f64,
 }
 
-impl From<&ResponseLogprob> for ResponseStreamLogprob {
-    fn from(value: &ResponseLogprob) -> Self {
+impl From<&ChatLogProbsContent> for ResponseStreamLogprob {
+    fn from(value: &ChatLogProbsContent) -> Self {
         Self {
             token: value.token.clone(),
             logprob: value.logprob,
@@ -228,7 +229,7 @@ enum OpenItem {
     Message {
         item_id: String,
         text: String,
-        logprobs: Vec<ResponseLogprob>,
+        logprobs: Vec<ChatLogProbsContent>,
     },
     FunctionCall {
         item_id: String,
@@ -477,22 +478,6 @@ impl OutputItemStreamer {
                 decoded_logprobs_to_openai_chat(attributed, top, self.return_tokens_as_token_ids)?
                     .content
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|value| ResponseLogprob {
-                        bytes: value.token.as_bytes().to_vec(),
-                        token: value.token,
-                        logprob: value.logprob,
-                        top_logprobs: value
-                            .top_logprobs
-                            .into_iter()
-                            .map(|top| ResponseTopLogprob {
-                                bytes: top.token.as_bytes().to_vec(),
-                                token: top.token,
-                                logprob: top.logprob,
-                            })
-                            .collect(),
-                    })
-                    .collect::<Vec<_>>()
             }
             _ => Vec::new(),
         };

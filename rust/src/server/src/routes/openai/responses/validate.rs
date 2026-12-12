@@ -77,7 +77,8 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
             )
         })
     {
-        // Encrypted reasoning is an accepted no-op for plaintext replays.
+        // Encrypted reasoning is an accepted no-op for Codex, which also
+        // replays plaintext reasoning items.
         bail_invalid_request!(
             param = "include",
             "only reasoning.encrypted_content and message.output_text.logprobs are supported"

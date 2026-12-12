@@ -12,9 +12,9 @@ use std::collections::HashMap;
 
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
+    ChatLogProbsContent, Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort,
+    StringOrArray, ToolChoiceValue, ToolReference, VllmXargs, default_true,
+    deserialize_request_top_k, deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -597,22 +597,6 @@ pub enum ResponseItemStatus {
     Completed,
 }
 
-/// One sampled token's probability in an output text part.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResponseLogprob {
-    pub token: String,
-    pub logprob: f64,
-    pub bytes: Vec<u8>,
-    pub top_logprobs: Vec<ResponseTopLogprob>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResponseTopLogprob {
-    pub token: String,
-    pub logprob: f64,
-    pub bytes: Vec<u8>,
-}
-
 /// One `output_text` content part of an output message item.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -621,8 +605,10 @@ pub enum ResponseOutputContentPart {
     OutputText {
         text: String,
         annotations: Vec<Value>,
-        /// Empty on `response.content_part.added`; populated on completion when requested.
-        logprobs: Option<Vec<ResponseLogprob>>,
+        /// Empty on `response.content_part.added`, like Python; omitted
+        /// elsewhere unless `include` asks for logprobs. The SDK `Logprob`
+        /// shape is the Chat Completions content entry.
+        logprobs: Option<Vec<ChatLogProbsContent>>,
     },
     Refusal {
         refusal: String,
