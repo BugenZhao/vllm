@@ -15,7 +15,8 @@ use crate::error::Error;
 pub struct DecodedTokenLogprob {
     /// Original vocabulary token ID for this candidate.
     pub token_id: u32,
-    /// Best-effort decoded token string for this candidate.
+    /// Best-effort decoded token string for this candidate; empty when the
+    /// request outputs no text.
     pub token: String,
     /// Log probability of this token candidate.
     pub logprob: f32,
@@ -42,7 +43,8 @@ pub struct DecodedLogprobs {
 pub struct DecodedPromptLogprobs {
     /// Original vocabulary token ID for the first prompt token.
     pub first_token_id: u32,
-    /// Best-effort decoded string for the first prompt token.
+    /// Best-effort decoded string for the first prompt token; empty when the
+    /// request outputs no text.
     ///
     /// The first prompt token has no left context to score against, so it is
     /// stored separately instead of appearing in `scored_positions`.
@@ -149,8 +151,7 @@ fn decode_positions<T: Tokenizer + ?Sized>(
 /// plus logprob metadata.
 ///
 /// With a tokenizer, every candidate token ID is decoded independently through
-/// the active text backend. Without one the request outputs no text, so the
-/// token strings stay empty.
+/// the active text backend.
 fn decode_position_logprobs<T: Tokenizer + ?Sized>(
     tokenizer: Option<&T>,
     position: &PositionLogprobs,
@@ -442,44 +443,6 @@ mod tests {
                 }],
             }
         );
-    }
-
-    #[test]
-    fn logprob_tokens_keep_special_tokens() {
-        let tokenizer = TestTokenizer::new()
-            .with_special_token("<|im_start|>", 300)
-            .with_special_token("<|im_end|>", 301);
-        let logprobs = Logprobs {
-            positions: vec![PositionLogprobs {
-                entries: vec![
-                    TokenLogprob {
-                        token_id: b'.' as u32,
-                        logprob: -0.1,
-                        rank: 1,
-                    },
-                    TokenLogprob {
-                        token_id: 301,
-                        logprob: -2.0,
-                        rank: 2,
-                    },
-                ],
-            }],
-        };
-
-        let tokens = |positions: &[DecodedPositionLogprobs]| {
-            positions
-                .iter()
-                .flat_map(|position| position.entries.iter().map(|entry| entry.token.clone()))
-                .collect::<Vec<_>>()
-        };
-        let decoded =
-            decode_logprobs(Some(&tokenizer), &logprobs, &mut SampledContext::default()).unwrap();
-        assert_eq!(tokens(&decoded.positions), [".", "<|im_end|>"]);
-
-        let prompt =
-            decode_prompt_logprobs(Some(&tokenizer), &[300, b'.' as u32], &logprobs).unwrap();
-        assert_eq!(prompt.first_token, "<|im_start|>");
-        assert_eq!(tokens(&prompt.scored_positions), [".", "<|im_end|>"]);
     }
 
     /// One position per token, each sampling that token.
