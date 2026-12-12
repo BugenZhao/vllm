@@ -257,10 +257,10 @@ fn fixture_message_to_chat_message(index: usize, message: FixtureMessage) -> Cha
         FixtureMessage::Tool {
             content,
             tool_call_id,
-        } => ChatMessage::tool_response(
-            to_chat_content(content),
-            tool_call_id.unwrap_or_else(|| format!("fixture-tool-response-{index}")),
-        ),
+        } => ChatMessage::ToolResponse {
+            content: to_chat_content(content),
+            tool_call_id,
+        },
     }
 }
 

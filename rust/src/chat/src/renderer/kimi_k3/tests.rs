@@ -137,6 +137,18 @@ fn message_refusals_are_request_errors() {
             call("{}"),
             ChatMessage::tool_response("{}", "call-unknown"),
         ],
+        // No call is left to name the second result.
+        vec![
+            call("{}"),
+            ChatMessage::ToolResponse {
+                content: "{}".into(),
+                tool_call_id: None,
+            },
+            ChatMessage::ToolResponse {
+                content: "{}".into(),
+                tool_call_id: None,
+            },
+        ],
         vec![ChatMessage::user("hi"), call("[1]")],
     ] {
         let request = crate::request::ChatRequest {
@@ -389,6 +401,52 @@ fn partial_tool_results_keep_assistant_call_position() {
         rendered
             .contains("<|open|>message role=\"tool\" tool=\"search\" index=\"2\"<|sep|>result-b")
     );
+}
+
+#[test]
+fn tool_results_without_an_id_are_named_by_call_order() {
+    let call = |id: &str, name: &str| {
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: "{}".to_string(),
+        })
+    };
+    let result = |content: &str, id: Option<&str>| ChatMessage::ToolResponse {
+        content: content.into(),
+        tool_call_id: id.map(str::to_string),
+    };
+    let calls =
+        || ChatMessage::assistant_blocks(vec![call("call-a", "weather"), call("call-b", "search")]);
+    let first = "message role=\"tool\" tool=\"weather\" index=\"1\"<|sep|>first";
+    let second = "message role=\"tool\" tool=\"search\" index=\"2\"<|sep|>second";
+
+    for messages in [
+        vec![calls(), result("first", None), result("second", None)],
+        // One missing ID makes the whole run follow call order.
+        vec![
+            calls(),
+            result("first", Some("call-b")),
+            result("second", None),
+        ],
+        // The order counts from the assistant message, not from the run.
+        vec![
+            calls(),
+            result("first", None),
+            ChatMessage::user("go on"),
+            result("second", None),
+        ],
+    ] {
+        let rendered = render_request(&crate::request::ChatRequest {
+            messages,
+            ..crate::request::ChatRequest::for_test()
+        });
+        let positions = [first, second].map(|text| rendered.find(text));
+        assert!(
+            positions[0].is_some() && positions[0] < positions[1],
+            "{rendered}"
+        );
+    }
 }
 
 #[test]

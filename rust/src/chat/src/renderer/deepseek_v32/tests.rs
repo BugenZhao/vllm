@@ -306,6 +306,45 @@ fn tool_results_follow_assistant_tool_call_id_order() {
 }
 
 #[test]
+fn tool_results_without_an_id_pair_with_calls_by_order() {
+    let call = |id: &str| {
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: id.to_string(),
+            name: "weather".to_string(),
+            arguments: "{}".to_string(),
+        })
+    };
+    let result = |content: &str, id: Option<&str>| ChatMessage::ToolResponse {
+        content: content.into(),
+        tool_call_id: id.map(str::to_string),
+    };
+    let request = |results: Vec<ChatMessage>| {
+        let mut messages = vec![
+            ChatMessage::user("Check the weather."),
+            ChatMessage::assistant_blocks(vec![call("call-a"), call("call-b")]),
+        ];
+        messages.extend(results);
+        thinking_request(messages)
+    };
+
+    for ids in [[None, None], [Some("call-b"), None]] {
+        let rendered = render_request(&request(vec![
+            result("first", ids[0]),
+            result("second", ids[1]),
+        ]));
+        assert!(
+            rendered.contains("<result>first</result>\n<result>second</result>"),
+            "{rendered}"
+        );
+    }
+
+    for count in [1, 3] {
+        let error = render_result(&request(vec![result("value", None); count])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::invalid_param("messages"));
+    }
+}
+
+#[test]
 fn tool_results_require_matching_tool_call_ids() {
     let request = thinking_request(vec![
         ChatMessage::user("Check the weather."),

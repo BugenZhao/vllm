@@ -301,11 +301,16 @@ impl HarmonyChatRenderer {
                 content,
                 tool_call_id,
             } => {
-                let name = conversation.tool_call_names.get(tool_call_id).ok_or_else(|| {
-                    invalid_messages!(
-                        "invalid Harmony tool message: unknown tool_call_id `{tool_call_id}`"
-                    )
-                })?;
+                // Like Python, a result without an ID is authored by a nameless
+                // function.
+                let name = match tool_call_id {
+                    Some(id) => conversation.tool_call_names.get(id).ok_or_else(|| {
+                        invalid_messages!(
+                            "invalid Harmony tool message: unknown tool_call_id `{id}`"
+                        )
+                    })?,
+                    None => "",
+                };
                 out.message(
                     Header::ToolResult { name },
                     [content.try_flatten_to_text()?.as_str()],

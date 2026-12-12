@@ -352,10 +352,10 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
         ChatMessage::Tool {
             content,
             tool_call_id,
-        } => Ok(VllmChatMessage::tool_response(
-            convert_content(content)?,
+        } => Ok(VllmChatMessage::ToolResponse {
+            content: convert_content(content)?,
             tool_call_id,
-        )),
+        }),
         ChatMessage::Developer {
             content,
             tools,
@@ -534,7 +534,7 @@ mod tests {
     };
     use vllm_tokenizer::{Tokenizer, test_utils::TestTokenizer};
 
-    use super::prepare_chat_request;
+    use super::{convert_message, prepare_chat_request};
     use crate::lora::LoraModelResolution;
     use crate::model_names::ServedModelNames;
     use crate::routes::openai::chat_completions::types::{
@@ -1338,11 +1338,28 @@ mod tests {
     fn chat_http_message_keeps_standard_role_errors() {
         let error = serde_json::from_value::<ChatMessage>(json!({
             "role": "tool",
-            "content": "Sunny",
+            "tool_call_id": "call_1",
         }))
         .unwrap_err();
 
-        expect!["missing field `tool_call_id`"].assert_eq(&error.to_report_string());
+        expect!["missing field `content`"].assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn tool_message_does_not_require_a_tool_call_id() {
+        for message in [
+            json!({"role": "tool", "content": "Sunny"}),
+            json!({"role": "tool", "content": "Sunny", "tool_call_id": null}),
+        ] {
+            let message = serde_json::from_value::<ChatMessage>(message).unwrap();
+            assert_eq!(
+                convert_message(message).unwrap(),
+                VllmChatMessage::ToolResponse {
+                    content: "Sunny".into(),
+                    tool_call_id: None,
+                }
+            );
+        }
     }
 
     #[test]
@@ -1776,7 +1793,7 @@ mod tests {
                 },
                 ChatMessage::Tool {
                     content: MessageContent::Text("Sunny".to_string()),
-                    tool_call_id: "call_1".to_string(),
+                    tool_call_id: Some("call_1".to_string()),
                 },
             ],
             tools: Some(vec![Tool {

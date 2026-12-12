@@ -280,7 +280,7 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
             let ChatMessage::ToolResponse { tool_call_id, .. } = message else {
                 break;
             };
-            let position = id_index.get(tool_call_id).copied();
+            let position = tool_call_id.as_ref().and_then(|id| id_index.get(id)).copied();
             unresolved |= position.is_none();
             run.push((
                 position,

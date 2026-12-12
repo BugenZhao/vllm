@@ -290,7 +290,10 @@ pub enum ChatMessage {
     /// Tool response content associated with one prior assistant tool call.
     ToolResponse {
         content: ChatContent,
-        tool_call_id: String,
+        /// `None` when the client did not say which call this answers. A
+        /// renderer that needs the call then falls back as its Python
+        /// counterpart does.
+        tool_call_id: Option<String>,
     },
     /// Message content under a role outside the standard set, passed to chat
     /// templates unchanged.
@@ -308,12 +311,10 @@ impl ChatMessage {
             ChatRole::Developer => Self::developer(content, None),
             ChatRole::User => Self::user(content),
             ChatRole::Assistant => Self::assistant_text(content),
-            ChatRole::ToolResponse => {
-                panic!(
-                    "tool response messages require a tool_call_id; \
-                     use ChatMessage::tool_response() instead"
-                )
-            }
+            ChatRole::ToolResponse => Self::ToolResponse {
+                content: content.into(),
+                tool_call_id: None,
+            },
             ChatRole::Custom(role) => Self::custom(role, content),
         }
     }
@@ -367,7 +368,7 @@ impl ChatMessage {
     pub fn tool_response(content: impl Into<ChatContent>, tool_call_id: impl Into<String>) -> Self {
         Self::ToolResponse {
             content: content.into(),
-            tool_call_id: tool_call_id.into(),
+            tool_call_id: Some(tool_call_id.into()),
         }
     }
 

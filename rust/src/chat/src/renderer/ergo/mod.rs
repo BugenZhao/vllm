@@ -284,7 +284,9 @@ fn order_tool_results(mut messages: Vec<&ChatMessage>) -> Vec<&ChatMessage> {
             let ChatMessage::ToolResponse { tool_call_id, .. } = message else {
                 unreachable!("the run holds only tool results");
             };
-            call_ids.iter().position(|id| id == tool_call_id).unwrap_or(call_ids.len())
+            (tool_call_id.as_deref())
+                .and_then(|tool_call_id| call_ids.iter().position(|id| *id == tool_call_id))
+                .unwrap_or(call_ids.len())
         });
         index = end;
     }
