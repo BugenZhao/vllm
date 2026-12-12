@@ -97,7 +97,9 @@ impl InklingChatRenderer {
                     content,
                     tool_call_id,
                 } => {
-                    let name = tool_call_id_to_name.get(tool_call_id).map(String::as_str);
+                    let name = (tool_call_id.as_ref())
+                        .and_then(|id| tool_call_id_to_name.get(id))
+                        .map(String::as_str);
                     self.write_inkling2_content(
                         &mut out,
                         self.special.message_tool,

@@ -293,32 +293,40 @@ fn render_tool_message(
         }
     }
 
-    let mut tool_results_by_id = HashMap::with_capacity(assistant_tool_calls.len());
-    for message in &messages[block_start..block_end] {
-        let ChatMessage::ToolResponse {
-            content,
-            tool_call_id,
-        } = message
-        else {
-            unreachable!("tool response block should only contain tool messages");
-        };
+    let tool_results = messages[block_start..block_end]
+        .iter()
+        .map(|message| match message {
+            ChatMessage::ToolResponse {
+                content,
+                tool_call_id,
+            } => (tool_call_id.as_deref(), content),
+            _ => unreachable!("tool response block should only contain tool messages"),
+        })
+        .collect::<Vec<_>>();
+    // Like the reference encoder, pair results with calls by order when a
+    // result does not name its call.
+    let result_ids = (tool_results.iter().map(|(id, _)| *id))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_else(|| assistant_tool_calls.iter().map(|call| call.id.as_str()).collect());
 
-        if !expected_tool_call_ids.contains(tool_call_id.as_str()) {
+    let mut tool_results_by_id = HashMap::with_capacity(assistant_tool_calls.len());
+    for (tool_call_id, (_, content)) in result_ids.into_iter().zip(&tool_results) {
+        if !expected_tool_call_ids.contains(tool_call_id) {
             bail_invalid_messages!(
                 "invalid DeepSeek V3.2 tool message: unknown tool_call_id `{tool_call_id}`"
             );
         }
 
-        if tool_results_by_id.insert(tool_call_id.as_str(), content).is_some() {
+        if tool_results_by_id.insert(tool_call_id, *content).is_some() {
             bail_invalid_messages!(
                 "invalid DeepSeek V3.2 tool message: duplicate tool_call_id `{tool_call_id}`"
             );
         }
     }
 
-    if tool_results_by_id.len() != assistant_tool_calls.len() {
+    if tool_results.len() != assistant_tool_calls.len() {
         bail_invalid_messages!(
-            "invalid DeepSeek V3.2 tool messages: missing tool result for assistant tool call"
+            "invalid DeepSeek V3.2 tool messages: expected one tool result per assistant tool call"
         );
     }
 

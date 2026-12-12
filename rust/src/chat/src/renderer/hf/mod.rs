@@ -492,7 +492,7 @@ fn to_template_message<'a>(
             reasoning: None,
             reasoning_content: None,
             tool_calls: None,
-            tool_call_id: Some(tool_call_id.clone()),
+            tool_call_id: tool_call_id.clone(),
         },
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
@@ -2037,6 +2037,22 @@ mod tests {
         .unwrap();
 
         assert_eq!(rendered, "get_weather|Paris|call_1|Sunny");
+    }
+
+    #[test]
+    fn chat_template_leaves_a_missing_tool_call_id_undefined() {
+        let request = sample_request(vec![ChatMessage::ToolResponse {
+            content: "Sunny".into(),
+            tool_call_id: None,
+        }]);
+
+        let rendered = render(
+            Some("{{ messages[0].tool_call_id is defined }}|{{ messages[0].content }}"),
+            &request,
+        )
+        .unwrap();
+
+        assert_eq!(rendered, "False|Sunny");
     }
 
     #[test]

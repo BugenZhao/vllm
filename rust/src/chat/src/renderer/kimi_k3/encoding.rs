@@ -18,7 +18,7 @@ use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
 };
-use crate::{AssistantContentBlock, AssistantToolCall};
+use crate::{AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall};
 
 pub(super) const OPEN: &str = "<|open|>";
 pub(super) const CLOSE: &str = "<|close|>";
@@ -105,20 +105,33 @@ pub(super) fn render_request_with_media_order(
     }
 
     // Track prior assistant tool-call ids for tool-result reordering / naming.
-    let mut tool_call_id_index: HashMap<String, (usize, String)> = HashMap::new();
-    let mut pending_tool_run: Vec<(usize, ChatMessage)> = Vec::new();
+    let mut tool_calls: Vec<&AssistantToolCall> = Vec::new();
+    let mut tool_result_count = 0usize;
+    // Pending tool results as (result position, message index, message).
+    let mut pending_tool_run: Vec<(usize, usize, ChatMessage)> = Vec::new();
 
     let flush_tool_run = |out: &mut K3TokenWriter<'_>,
-                          run: &mut Vec<(usize, ChatMessage)>,
-                          id_index: &HashMap<String, (usize, String)>|
+                          run: &mut Vec<(usize, usize, ChatMessage)>,
+                          calls: &[&AssistantToolCall]|
      -> Result<()> {
         if run.is_empty() {
             return Ok(());
         }
+        // Like `encoding_k3.py`, name the results by call order when one of them
+        // does not name its call.
+        let by_order = run.iter().any(|(_, _, message)| {
+            matches!(
+                message,
+                ChatMessage::ToolResponse {
+                    tool_call_id: None,
+                    ..
+                }
+            )
+        });
 
         let mut resolved = Vec::with_capacity(run.len());
         let mut unresolved = false;
-        for (offset, message) in run.drain(..) {
+        for (result_index, offset, message) in run.drain(..) {
             let ChatMessage::ToolResponse {
                 content,
                 tool_call_id,
@@ -126,9 +139,16 @@ pub(super) fn render_request_with_media_order(
             else {
                 unreachable!("pending tool run only holds tool responses");
             };
-            match id_index.get(&tool_call_id) {
-                Some(&(position, ref name)) => {
-                    resolved.push((position, offset, content, Some(name.clone())));
+            let call_index = if by_order {
+                Some(result_index).filter(|index| *index < calls.len())
+            } else {
+                calls
+                    .iter()
+                    .position(|call| !call.id.is_empty() && Some(&call.id) == tool_call_id.as_ref())
+            };
+            match call_index {
+                Some(index) => {
+                    resolved.push((index + 1, offset, content, Some(calls[index].name.clone())));
                 }
                 None => {
                     unresolved = true;
@@ -160,11 +180,12 @@ pub(super) fn render_request_with_media_order(
     for (message_index, message) in request.messages.iter().enumerate() {
         match message {
             ChatMessage::ToolResponse { .. } => {
-                pending_tool_run.push((message_index, message.clone()));
+                pending_tool_run.push((tool_result_count, message_index, message.clone()));
+                tool_result_count += 1;
                 continue;
             }
             _ => {
-                flush_tool_run(&mut out, &mut pending_tool_run, &tool_call_id_index)?;
+                flush_tool_run(&mut out, &mut pending_tool_run, &tool_calls)?;
             }
         }
 
@@ -188,18 +209,8 @@ pub(super) fn render_request_with_media_order(
                 write_role_message(&mut out, "user", None, message_index, content)?;
             }
             ChatMessage::Assistant { content } => {
-                tool_call_id_index.clear();
-                let mut call_position = 0usize;
-                for block in content {
-                    if let AssistantContentBlock::ToolCall(call) = block {
-                        call_position += 1;
-                        if !call.id.is_empty() {
-                            tool_call_id_index
-                                .entry(call.id.clone())
-                                .or_insert((call_position, call.name.clone()));
-                        }
-                    }
-                }
+                tool_calls = content.tool_calls().collect();
+                tool_result_count = 0;
 
                 write_assistant_message(&mut out, content, thinking)?;
             }
@@ -209,7 +220,7 @@ pub(super) fn render_request_with_media_order(
             }
         }
     }
-    flush_tool_run(&mut out, &mut pending_tool_run, &tool_call_id_index)?;
+    flush_tool_run(&mut out, &mut pending_tool_run, &tool_calls)?;
 
     match request.tool_choice() {
         ChatToolChoice::Required => {

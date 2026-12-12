@@ -220,6 +220,25 @@ fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
     assert!(renderer.render(&request).is_err());
 }
 
+/// Python names the tool author `functions.` when the result has no ID.
+#[test]
+fn renders_tool_response_without_id() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::ToolResponse {
+            content: "sunny".into(),
+            tool_call_id: None,
+        }],
+        ..ChatRequest::for_test()
+    };
+
+    let rendered = render_prompt_text(&request);
+
+    assert!(
+        rendered.contains("<|start|>functions.<|channel|>commentary to=assistant<|message|>sunny"),
+        "{rendered}"
+    );
+}
+
 #[test]
 fn rejects_unknown_tool_response_id() {
     let request = ChatRequest {

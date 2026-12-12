@@ -739,7 +739,10 @@ fn sorted_tool_response_indices(
         let ChatMessage::ToolResponse { tool_call_id, .. } = &messages[*index] else {
             unreachable!("tool response block should only contain tool messages");
         };
-        tool_call_order.get(tool_call_id.as_str()).copied().unwrap_or(0)
+        (tool_call_id.as_ref())
+            .and_then(|id| tool_call_order.get(id))
+            .copied()
+            .unwrap_or(0)
     });
     indices
 }

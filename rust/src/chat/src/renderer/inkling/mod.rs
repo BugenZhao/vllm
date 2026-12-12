@@ -360,11 +360,14 @@ impl InklingChatRenderer {
         &self,
         out: &mut Vec<u32>,
         content: &ChatContent,
-        tool_call_id: &str,
+        tool_call_id: Option<&str>,
         tool_call_id_to_name: &HashMap<String, String>,
     ) -> Result<()> {
         let role_token_id = self.special.message_tool;
-        let tool_name = tool_call_id_to_name.get(tool_call_id).map(String::as_str).unwrap_or("");
+        let tool_name = tool_call_id
+            .and_then(|id| tool_call_id_to_name.get(id))
+            .map(String::as_str)
+            .unwrap_or("");
         let parts = match content {
             ChatContent::Text(text) => {
                 return self.write_text_block(out, role_token_id, Some(tool_name), text);
@@ -462,7 +465,7 @@ impl ChatRenderer for InklingChatRenderer {
                     self.write_tool_response(
                         &mut out,
                         content,
-                        tool_call_id,
+                        tool_call_id.as_deref(),
                         &tool_call_id_to_name,
                     )?;
                 }

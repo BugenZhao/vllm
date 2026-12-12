@@ -615,7 +615,7 @@ impl ToolReference {
 /// roles; the trait impls below dispatch on the role tag and handle
 /// [`ChatMessage::Custom`] separately. A `#[serde(untagged)]` fallback variant
 /// would also accept malformed standard messages, such as a `tool` message
-/// without `tool_call_id`, and replace their field errors with serde's generic
+/// without `content`, and replace their field errors with serde's generic
 /// untagged-enum error.
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -646,7 +646,8 @@ pub enum ChatMessage {
     #[serde(rename = "tool")]
     Tool {
         content: MessageContent,
-        tool_call_id: String,
+        /// Required by OpenAI, but optional here as in the Python frontend.
+        tool_call_id: Option<String>,
     },
     #[serde(rename = "developer")]
     Developer {
