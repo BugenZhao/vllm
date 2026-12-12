@@ -1025,7 +1025,7 @@ pub struct ChatLogProbs {
 }
 
 /// Mirrors the Python vLLM `ChatCompletionLogProbsContent` class.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ChatLogProbsContent {
     pub token: String,
     pub logprob: f64,
@@ -1034,7 +1034,7 @@ pub struct ChatLogProbsContent {
 }
 
 /// Mirrors the Python vLLM `ChatCompletionLogProb` class.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct TopLogProb {
     pub token: String,
     pub logprob: f64,

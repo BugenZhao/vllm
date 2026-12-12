@@ -113,6 +113,7 @@ pub(super) fn prepare_chat_request(
         if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty()))
             && !content.has_tool_calls());
     Ok(ChatRequest {
+        attribute_text_logprobs: false,
         request_id: request_context.request_id,
         messages,
         sampling_params: SamplingParams {

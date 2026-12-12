@@ -5589,6 +5589,7 @@ dependencies = [
  "vllm-llm",
  "vllm-metrics",
  "vllm-mm-cache",
+ "vllm-parser",
  "vllm-proto",
  "vllm-remote-llm",
  "vllm-text",

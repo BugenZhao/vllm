@@ -96,7 +96,12 @@ pub async fn create_responses(
         created_at,
     );
 
-    let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
+    let items = OutputItemStreamer::new(
+        prepared.include_reasoning,
+        prepared.tool_names,
+        prepared.output_logprobs,
+        api_server_options.default_return_tokens_as_token_ids,
+    );
     if stream_requested {
         let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
         let sse_stream = responses_sse_stream(event_stream).instrument_stream(request_span);
@@ -177,7 +182,7 @@ async fn collect_responses(
             }
         }
         // Only the final output matters here; the item events are discarded.
-        items.on_event(&event);
+        items.on_event(&event)?;
         if let Some(terminal) = TerminalOutput::from_event(event, false) {
             break terminal;
         }
@@ -342,8 +347,12 @@ async fn responses_event_stream(
     let mut delta_log = log_outputs.logs_deltas().then(|| StreamDeltaLog::new(log_outputs));
     let mut terminal = None;
     while let Some(next) = stream.next().await {
+        let next = next.map_err(|error| error.to_report_string()).and_then(|event| {
+            let item_events = items.on_event(&event).map_err(|error| format!("{error:?}"))?;
+            Ok((event, item_events))
+        });
         match next {
-            Ok(event) => {
+            Ok((event, item_events)) => {
                 match &event {
                     ChatEvent::LogprobsDelta { token_ids, .. } => {
                         if let Some(delta_log) = delta_log.as_mut() {
@@ -369,7 +378,7 @@ async fn responses_event_stream(
                     }
                     _ => {}
                 }
-                for event in items.on_event(&event) {
+                for event in item_events {
                     // Record each delta as its frame is yielded to the
                     // response body: one chat event can become several frames,
                     // and a stream dropped between them never yields the rest.
@@ -384,7 +393,7 @@ async fn responses_event_stream(
                 }
             }
             Err(error) => {
-                error!(error = %error.as_report(), "responses stream failed");
+                error!(%error, "responses stream failed");
                 for event in items.on_stream_end(None) {
                     y.yield_ok(event).await;
                 }

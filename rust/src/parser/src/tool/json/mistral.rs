@@ -115,7 +115,7 @@ impl MistralJsonArrayToolParser {
         output: &mut ToolParserOutput,
     ) -> Result<()> {
         match event {
-            JsonToolCallEvent::Text { len } => output.push_text(&self.buffer.text[..len]),
+            JsonToolCallEvent::Text { len } => output.push_text(self.buffer.prefix(len)),
             JsonToolCallEvent::ToolCallStart => self.mode = Mode::Header,
             JsonToolCallEvent::ToolCallHeader { function_name } => {
                 let tool_index = self.emitted_tool_count;
@@ -245,7 +245,7 @@ impl ToolParser for MistralJsonArrayToolParser {
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
         match self.mode {
-            Mode::Text => output.push_text(&self.buffer.text),
+            Mode::Text => output.push_text(self.buffer.take()),
             Mode::Header | Mode::Arguments { .. } => {
                 return Err(ToolParserError::IncompleteToolCall { parser: "Mistral" });
             }
@@ -254,12 +254,12 @@ impl ToolParser for MistralJsonArrayToolParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = Mode::Text;
         self.active_tool_index = None;
         self.emitted_tool_count = 0;
         self.call_ids.clear();
-        self.buffer.take().text
+        self.buffer.take()
     }
 }
 
@@ -499,7 +499,11 @@ mod tests {
             ToolParserOutput {
                 events: [
                     Text(
-                        "I'll help.\n",
+                        DecodedText {
+                            text: "I'll help.\n",
+                            attributions: [],
+                            sources: [],
+                        },
                     ),
                     ToolCall(
                         ToolCallDelta {

@@ -12,9 +12,9 @@ use std::collections::HashMap;
 
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::types::{
-    Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort, StringOrArray,
-    ToolChoiceValue, ToolReference, VllmXargs, default_true, deserialize_request_top_k,
-    deserialize_text_or_list,
+    ChatLogProbsContent, Function, FunctionChoice, ImageDetail, InputAudio, ReasoningEffort,
+    StringOrArray, ToolChoiceValue, ToolReference, VllmXargs, default_true,
+    deserialize_request_top_k, deserialize_text_or_list,
 };
 use itertools::Either;
 use serde::de::{self, Deserializer};
@@ -606,11 +606,9 @@ pub enum ResponseOutputContentPart {
         text: String,
         annotations: Vec<Value>,
         /// Empty on `response.content_part.added`, like Python; omitted
-        /// elsewhere.
-        ///
-        /// TODO: populated when `include=message.output_text.logprobs` is
-        /// implemented.
-        logprobs: Option<Vec<Value>>,
+        /// elsewhere unless `include` asks for logprobs. The SDK `Logprob`
+        /// shape is the Chat Completions content entry.
+        logprobs: Option<Vec<ChatLogProbsContent>>,
     },
     Refusal {
         refusal: String,

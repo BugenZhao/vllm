@@ -42,7 +42,7 @@ impl Parsed {
         let mut parsed = Self::default();
         for event in &output.events {
             match event {
-                UnifiedParserEvent::Text(text) => parsed.content.push_str(text),
+                UnifiedParserEvent::Text(text) => parsed.content.push_str(&text.text),
                 UnifiedParserEvent::Reasoning(piece) => {
                     parsed.reasoning.push_str(&piece.text);
                     parsed.reasoning_tokens += piece.attributions.len();
@@ -331,6 +331,7 @@ fn harmony_reasoning_tokens_of_a_call_follow_its_last_delta() {
                             },
                         },
                     ],
+                    sources: [],
                 },
             ),
         ]

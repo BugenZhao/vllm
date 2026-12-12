@@ -168,6 +168,7 @@ pub(super) fn prepare_chat_request(
     let max_tokens = request.max_completion_tokens.or(request.max_tokens);
 
     let chat_request = ChatRequest {
+        attribute_text_logprobs: false,
         request_id: request_id.clone(),
         messages,
         sampling_params: SamplingParams {

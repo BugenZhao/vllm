@@ -35,7 +35,10 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_parser::output_grammar::BuiltOutputGrammar;
 use vllm_parser::tool::JsonStyle;
-use vllm_text::{DecodedTextEvent, Finished, Prompt};
+use vllm_text::{
+    DecodedLogprobs, DecodedPositionLogprobs, DecodedTextEvent, DecodedTokenLogprob, Finished,
+    Prompt,
+};
 use vllm_tokenizer::Tokenizer;
 
 const TEXT_COMPLETION_CHUNK_CHARS: usize = 7;
@@ -1075,6 +1078,7 @@ async fn parse_completion(
     };
 
     let mut request = base_request.clone();
+    request.attribute_text_logprobs = true;
     let mut processor = backends.chat_backend.new_chat_output_processor(
         &mut request,
         NewChatOutputProcessorOptions {
@@ -1094,12 +1098,25 @@ async fn parse_completion(
     )?;
     let mut events = processor.process(decoded)?;
 
+    let mut text_tokens = String::new();
     while let Some(event) = events.next().await {
-        if let ChatEvent::Done { message, .. } = event? {
-            return Ok(ParsedCompletion {
-                message,
-                output_grammar,
-            });
+        match event? {
+            ChatEvent::BlockDelta {
+                text_logprobs: Some(logprobs),
+                ..
+            } => text_tokens.extend(
+                logprobs.positions.into_iter().map(|position| position.entries[0].token.clone()),
+            ),
+            ChatEvent::Done { message, .. } => {
+                // Exactly the tokens the text came from carry its logprobs;
+                // only whitespace around the text may be trimmed.
+                assert_eq!(text_tokens.trim(), message.text());
+                return Ok(ParsedCompletion {
+                    message,
+                    output_grammar,
+                });
+            }
+            _ => {}
         }
     }
 
@@ -1148,9 +1165,15 @@ fn decoded_completion_stream(
             );
             split_by_chars(body, TEXT_COMPLETION_CHUNK_CHARS)
                 .into_iter()
-                .map(|delta| DecodedCompletionChunk {
+                .enumerate()
+                .map(|(index, delta)| DecodedCompletionChunk {
                     delta: rest.drain_prefix(delta.len()),
-                    token_ids: Vec::new(), // unused for text-level roundtrip cases
+                    // Char chunks split tokens, so sample them all up front.
+                    token_ids: if index == 0 {
+                        token_ids.clone()
+                    } else {
+                        Vec::new()
+                    },
                 })
                 .collect()
         }
@@ -1194,12 +1217,26 @@ fn decoded_completion_stream(
                 aux_objects: None,
                 timestamps: Default::default(),
             });
+            let positions = chunk
+                .token_ids
+                .iter()
+                .map(|&token_id| {
+                    Ok(DecodedPositionLogprobs {
+                        entries: vec![DecodedTokenLogprob {
+                            token_id,
+                            token: tokenizer.decode(&[token_id], false)?,
+                            logprob: 0.0,
+                            rank: 1,
+                        }],
+                    })
+                })
+                .collect::<Result<_>>()?;
             events.push(DecodedTextEvent::TextDelta {
                 decoded: chunk.delta,
                 sampled: vllm_text::SampledDelta {
                     timestamp: 0.0,
                     token_ids: chunk.token_ids,
-                    logprobs: None,
+                    logprobs: Some(DecodedLogprobs { positions }),
                     sampling_mask: None,
                 },
                 finished: finished.map(Box::new),

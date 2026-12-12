@@ -71,6 +71,8 @@ pub(crate) struct PreparedResponsesRequest {
     pub meta: ResponseMeta,
     /// Whether reasoning items appear in the output.
     pub include_reasoning: bool,
+    /// Alternatives per output text token, when `include` asks for logprobs.
+    pub output_logprobs: Option<i32>,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
     pub chat_request: ChatRequest,
@@ -113,7 +115,7 @@ pub(crate) fn prepare_responses_request(
         top_logprobs,
         text,
         truncation,
-        include: _,
+        include,
         presence_penalty,
         frequency_penalty,
         repetition_penalty,
@@ -140,6 +142,10 @@ pub(crate) fn prepare_responses_request(
         ec_transfer_params,
         vllm_xargs,
     } = request;
+
+    let output_logprobs = include
+        .is_some_and(|include| include.iter().any(|field| field == "message.output_text.logprobs"))
+        .then_some(top_logprobs.unwrap_or(0));
 
     let response_model = lora_resolution.response_model();
 
@@ -225,7 +231,7 @@ pub(crate) fn prepare_responses_request(
             max_tokens: max_output_tokens,
             min_tokens,
             thinking_token_budget,
-            logprobs: None,
+            logprobs: output_logprobs,
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
             prompt_logprob_start: None,
@@ -276,6 +282,7 @@ pub(crate) fn prepare_responses_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
+        attribute_text_logprobs: output_logprobs.is_some(),
     };
 
     let meta = ResponseMeta {
@@ -288,7 +295,8 @@ pub(crate) fn prepare_responses_request(
         previous_response_id,
         reasoning,
         service_tier: service_tier.unwrap_or_default(),
-        top_logprobs,
+        // Like Python, echo the count sent to the engine.
+        top_logprobs: output_logprobs,
         text,
         truncation,
     };
@@ -299,6 +307,7 @@ pub(crate) fn prepare_responses_request(
         include_reasoning,
         tool_names,
         chat_request,
+        output_logprobs,
     })
 }
 

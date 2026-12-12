@@ -254,6 +254,7 @@ fn chat_request(
     let tool_context = ResolvedToolContext::new(&messages, Vec::new(), None, true)
         .expect("plain text messages declare no tools");
     ChatRequest {
+        attribute_text_logprobs: false,
         request_id,
         messages,
         sampling_params: vllm_text::SamplingParams::default(),
