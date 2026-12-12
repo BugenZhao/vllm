@@ -18,7 +18,7 @@ use vllm_llm::{
 use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
 
 use super::logprobs::{
-    DecodedLogprobs, DecodedPromptLogprobs, decode_logprobs, decode_prompt_logprobs,
+    DecodedLogprobs, DecodedPromptLogprobs, SampledContext, decode_logprobs, decode_prompt_logprobs,
 };
 use crate::error::Error;
 
@@ -238,6 +238,7 @@ pub async fn decoded_text_event_stream(
     let mut sampling_mask_row_count: Option<usize> = None;
     let mut routed_experts = AuxOutputRows::default();
     let text_tokenizer = decode_options.detokenize.then_some(tokenizer.as_ref());
+    let mut logprob_context = SampledContext::default();
 
     while let Some(next) = raw_stream.next().await {
         let mut output = next?;
@@ -359,7 +360,7 @@ pub async fn decoded_text_event_stream(
 
         let mut decoded_logprobs = new_logprobs
             .as_ref()
-            .map(|logprobs| decode_logprobs(text_tokenizer, logprobs))
+            .map(|logprobs| decode_logprobs(text_tokenizer, logprobs, &mut logprob_context))
             .transpose()?;
 
         if !intermediate {
@@ -863,6 +864,49 @@ mod tests {
             &collected.finish_reason,
             logprob_tokens,
         ));
+    }
+
+    /// The bytes of "你" arrive in two engine updates, so completing it needs the
+    /// sampled tokens of the earlier one.
+    #[tokio::test]
+    async fn logprob_tokens_repair_split_characters_across_engine_updates() {
+        let update = |token_ids: &[u32], finish_reason| {
+            let mut output = GenerateOutput::for_test(None, token_ids.to_vec(), finish_reason);
+            output.logprobs = Some(Logprobs {
+                positions: token_ids
+                    .iter()
+                    .map(|&token_id| PositionLogprobs {
+                        entries: vec![TokenLogprob {
+                            token_id,
+                            logprob: -0.5,
+                            rank: 1,
+                        }],
+                    })
+                    .collect(),
+            });
+            output
+        };
+        let mut first = update(&[0xE4, 0xBD], None);
+        first.prompt_info =
+            GenerateOutput::for_test(Some(Arc::from(ascii_tokens("hi"))), vec![], None).prompt_info;
+        let last = update(&[0xA0], Some(FinishReason::Length));
+
+        let collected = decoded_text_event_stream(
+            "test".into(),
+            Arc::new(TestTokenizer::new()),
+            stream::iter([Ok(first), Ok(last)]),
+            TextDecodeOptions::default(),
+            false,
+        )
+        .collect_output()
+        .await
+        .unwrap();
+
+        let tokens: Vec<_> = (collected.logprobs.unwrap().positions.into_iter())
+            .map(|position| position.entries[0].token.clone())
+            .collect();
+        assert_eq!(tokens, ["", "", "你"]);
+        assert_eq!(collected.text, "你");
     }
 
     /// `skip_special_tokens` applies to the output text only: sampled,
