@@ -99,8 +99,7 @@ pub struct ToolParserOutput {
 
 impl ToolParserOutput {
     /// Append one visible text event if `text` is non-empty.
-    pub fn push_text(&mut self, text: impl Into<DecodedText>) {
-        let text = text.into();
+    pub fn push_text(&mut self, text: DecodedText) {
         if text.text.is_empty() {
             return;
         }

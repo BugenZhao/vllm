@@ -81,18 +81,6 @@ pub struct DecodedText {
     pub sources: SmallVec<[TokenSource; 4]>,
 }
 
-impl From<String> for DecodedText {
-    fn from(text: String) -> Self {
-        Self::unattributed(text)
-    }
-}
-
-impl From<&str> for DecodedText {
-    fn from(text: &str) -> Self {
-        Self::unattributed(text)
-    }
-}
-
 impl DecodedText {
     /// Create decoded text without token attribution records. Mostly for testing purposes.
     pub fn unattributed(text: impl Into<String>) -> Self {

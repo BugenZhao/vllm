@@ -429,7 +429,7 @@ mod tests {
         }
 
         fn reset(&mut self) -> DecodedText {
-            std::mem::take(&mut self.reset_text).into()
+            DecodedText::unattributed(std::mem::take(&mut self.reset_text))
         }
     }
 
@@ -474,7 +474,7 @@ mod tests {
 
     fn text(delta: &str) -> UnifiedParserOutput {
         let mut output = UnifiedParserOutput::default();
-        output.push_text(delta.to_string());
+        output.push_text(DecodedText::unattributed(delta));
         output
     }
 

@@ -320,7 +320,7 @@ impl HarmonyUnifiedParser {
             Segment::Text { started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
                 if first && std::mem::replace(&mut self.text_emitted, true) {
-                    output.push_text("\n");
+                    output.push_text(DecodedText::unattributed("\n"));
                 }
                 output.push_text(piece);
             }

@@ -63,8 +63,7 @@ pub struct UnifiedParserOutput {
 
 impl UnifiedParserOutput {
     /// Append one visible text event if `delta` is non-empty.
-    pub fn push_text(&mut self, delta: impl Into<DecodedText>) {
-        let delta = delta.into();
+    pub fn push_text(&mut self, delta: DecodedText) {
         if delta.text.is_empty() {
             return;
         }
@@ -127,9 +126,9 @@ mod tests {
     #[test]
     fn unified_parser_output_coalesces_adjacent_text_events() {
         let mut output = UnifiedParserOutput::default();
-        output.push_text("hello");
-        output.push_text(" ");
-        output.push_text("world");
+        output.push_text(DecodedText::unattributed("hello"));
+        output.push_text(DecodedText::unattributed(" "));
+        output.push_text(DecodedText::unattributed("world"));
         output.push_reasoning(DecodedText::unattributed("think"));
         output.push_reasoning(DecodedText::unattributed("ing"));
         output.push_call(ToolCallDelta {
@@ -137,19 +136,19 @@ mod tests {
             name: Some("lookup".to_string()),
             arguments: "{}".to_string(),
         });
-        output.push_text("!");
+        output.push_text(DecodedText::unattributed("!"));
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Text("hello world".into()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("hello world")),
                 UnifiedParserEvent::Reasoning(DecodedText::unattributed("thinking")),
                 UnifiedParserEvent::ToolCall(ToolCallDelta {
                     tool_index: 0,
                     name: Some("lookup".to_string()),
                     arguments: "{}".to_string(),
                 }),
-                UnifiedParserEvent::Text("!".into()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("!")),
             ]
         );
     }
@@ -157,25 +156,25 @@ mod tests {
     #[test]
     fn unified_parser_output_append_coalesces_adjacent_events() {
         let mut output = UnifiedParserOutput::default();
-        output.push_text("hello");
+        output.push_text(DecodedText::unattributed("hello"));
 
         let mut other = UnifiedParserOutput::default();
-        other.push_text(" ");
-        other.push_text("world");
+        other.push_text(DecodedText::unattributed(" "));
+        other.push_text(DecodedText::unattributed("world"));
         other.push_reasoning(DecodedText::unattributed("think"));
         output.append(other);
 
         let mut after_reasoning = UnifiedParserOutput::default();
         after_reasoning.push_reasoning(DecodedText::unattributed("ing"));
-        after_reasoning.push_text("!");
+        after_reasoning.push_text(DecodedText::unattributed("!"));
         output.append(after_reasoning);
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Text("hello world".into()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("hello world")),
                 UnifiedParserEvent::Reasoning(DecodedText::unattributed("thinking")),
-                UnifiedParserEvent::Text("!".into()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("!")),
             ]
         );
     }

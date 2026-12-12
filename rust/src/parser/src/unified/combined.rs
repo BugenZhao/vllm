@@ -410,7 +410,7 @@ mod tests {
             _chunk: DecodedText,
             output: &mut crate::tool::ToolParserOutput,
         ) -> crate::tool::Result<()> {
-            output.push_text("committed");
+            output.push_text(DecodedText::unattributed("committed"));
             Err(crate::tool::ToolParserError::ParsingFailed {
                 message: "synthetic failure".to_string(),
             })
@@ -596,7 +596,9 @@ mod tests {
         assert!(matches!(error, crate::unified::UnifiedParserError::Tool(_)));
         assert_eq!(
             output.events,
-            vec![UnifiedParserEvent::Text("committed".into())]
+            vec![UnifiedParserEvent::Text(DecodedText::unattributed(
+                "committed"
+            ))]
         );
     }
 

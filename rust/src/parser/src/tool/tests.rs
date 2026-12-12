@@ -37,26 +37,26 @@ fn tool_parser_does_not_preserve_special_tokens_by_default() {
 #[test]
 fn tool_parser_output_coalesces_adjacent_text_events() {
     let mut output = ToolParserOutput::default();
-    output.push_text("hello");
-    output.push_text(" ");
-    output.push_text("world");
+    output.push_text(DecodedText::unattributed("hello"));
+    output.push_text(DecodedText::unattributed(" "));
+    output.push_text(DecodedText::unattributed("world"));
     output.push_call(ToolCallDelta {
         tool_index: 0,
         name: Some("lookup".to_string()),
         arguments: "{}".to_string(),
     });
-    output.push_text("!");
+    output.push_text(DecodedText::unattributed("!"));
 
     assert_eq!(
         output.events,
         vec![
-            ToolParserEvent::Text("hello world".into()),
+            ToolParserEvent::Text(DecodedText::unattributed("hello world")),
             ToolParserEvent::ToolCall(ToolCallDelta {
                 tool_index: 0,
                 name: Some("lookup".to_string()),
                 arguments: "{}".to_string(),
             }),
-            ToolParserEvent::Text("!".into()),
+            ToolParserEvent::Text(DecodedText::unattributed("!")),
         ]
     );
 }
@@ -64,11 +64,11 @@ fn tool_parser_output_coalesces_adjacent_text_events() {
 #[test]
 fn tool_parser_output_append_coalesces_adjacent_text_events() {
     let mut output = ToolParserOutput::default();
-    output.push_text("hello");
+    output.push_text(DecodedText::unattributed("hello"));
 
     let mut other = ToolParserOutput::default();
-    other.push_text(" ");
-    other.push_text("world");
+    other.push_text(DecodedText::unattributed(" "));
+    other.push_text(DecodedText::unattributed("world"));
     output.append(other);
 
     let mut after_call = ToolParserOutput::default();
@@ -77,19 +77,19 @@ fn tool_parser_output_append_coalesces_adjacent_text_events() {
         name: Some("lookup".to_string()),
         arguments: "{}".to_string(),
     });
-    after_call.push_text("!");
+    after_call.push_text(DecodedText::unattributed("!"));
     output.append(after_call);
 
     assert_eq!(
         output.events,
         vec![
-            ToolParserEvent::Text("hello world".into()),
+            ToolParserEvent::Text(DecodedText::unattributed("hello world")),
             ToolParserEvent::ToolCall(ToolCallDelta {
                 tool_index: 0,
                 name: Some("lookup".to_string()),
                 arguments: "{}".to_string(),
             }),
-            ToolParserEvent::Text("!".into()),
+            ToolParserEvent::Text(DecodedText::unattributed("!")),
         ]
     );
 }
@@ -100,7 +100,7 @@ fn default_parse_complete_delegates_through_parse_chunk_and_finish() {
 
     impl ToolParser for StreamingParser {
         fn parse_into(&mut self, _chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
-            output.push_text("prefix ");
+            output.push_text(DecodedText::unattributed("prefix "));
             for call in [
                 ToolCallDelta {
                     tool_index: 0,
@@ -125,7 +125,7 @@ fn default_parse_complete_delegates_through_parse_chunk_and_finish() {
 
         fn finish(&mut self) -> Result<ToolParserOutput> {
             let mut output = ToolParserOutput::default();
-            output.push_text("suffix");
+            output.push_text(DecodedText::unattributed("suffix"));
             output.push_call(ToolCallDelta {
                 tool_index: 0,
                 name: None,
