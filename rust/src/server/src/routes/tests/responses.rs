@@ -291,6 +291,7 @@ async fn responses_logprobs_preserve_repeated_occurrences_and_delayed_utf8() {
                 json!({"stream": stream, "include": ["message.output_text.logprobs"]}),
             )
             .await;
+            assert_eq!(response["top_logprobs"], 0);
             let part = &response["output"][0]["content"][0];
             assert_eq!(part["text"], text);
             let rows = part["logprobs"].as_array().unwrap();
@@ -317,6 +318,7 @@ async fn responses_logprobs_require_include_and_validate_requested_counts() {
         )
         .await;
         assert!(response["output"][0]["content"][0].get("logprobs").is_none());
+        assert_eq!(response["top_logprobs"], json!(null));
         assert!(
             events
                 .iter()

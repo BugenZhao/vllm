@@ -71,6 +71,7 @@ pub(crate) struct PreparedResponsesRequest {
     pub meta: ResponseMeta,
     /// Whether reasoning items appear in the output.
     pub include_reasoning: bool,
+    /// Alternatives per output text token, when `include` asks for logprobs.
     pub output_logprobs: Option<i32>,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
@@ -86,11 +87,6 @@ pub(crate) fn prepare_responses_request(
 ) -> Result<PreparedResponsesRequest, ApiError> {
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request)?;
-    let output_logprobs = request
-        .include
-        .as_ref()
-        .is_some_and(|include| include.iter().any(|field| field == "message.output_text.logprobs"))
-        .then_some(request.top_logprobs.unwrap_or(0));
 
     let request_id = ctx.request_id.clone();
 
@@ -119,7 +115,7 @@ pub(crate) fn prepare_responses_request(
         top_logprobs,
         text,
         truncation,
-        include: _,
+        include,
         presence_penalty,
         frequency_penalty,
         repetition_penalty,
@@ -146,6 +142,10 @@ pub(crate) fn prepare_responses_request(
         ec_transfer_params,
         vllm_xargs,
     } = request;
+
+    let output_logprobs = include
+        .is_some_and(|include| include.iter().any(|field| field == "message.output_text.logprobs"))
+        .then_some(top_logprobs.unwrap_or(0));
 
     let response_model = lora_resolution.response_model();
 
@@ -295,7 +295,8 @@ pub(crate) fn prepare_responses_request(
         previous_response_id,
         reasoning,
         service_tier: service_tier.unwrap_or_default(),
-        top_logprobs,
+        // Like Python, echo the count sent to the engine.
+        top_logprobs: output_logprobs,
         text,
         truncation,
     };
