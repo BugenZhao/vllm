@@ -259,16 +259,28 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    /// Processor output field → engine kwarg name, for the metadata fields the
+    /// engine's model reads under another name.
+    metadata_field_names: HashMap<String, String>,
 }
 
 impl ResolvedMultimodalSpec {
-    fn new(raw: &'static dyn ModelProcessorSpec, modality: Modality) -> Self {
+    fn new(
+        raw: &'static dyn ModelProcessorSpec,
+        modality: Modality,
+        metadata_field_names: &HashMap<String, String>,
+    ) -> Self {
         Self {
             raw,
             modality,
             field_layouts: raw.encoder_field_layouts_for(modality),
-            keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
+            keep_on_cpu_keys: raw
+                .keep_on_cpu_keys_for(modality)
+                .into_iter()
+                .chain(metadata_field_names.keys().cloned())
+                .collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            metadata_field_names: metadata_field_names.clone(),
         }
     }
 
@@ -286,6 +298,11 @@ impl ResolvedMultimodalSpec {
             Modality::Audio => audio::AUDIO_PRIMARY_KEY,
             Modality::ImageEmbeds => unreachable!("image embeds use no encoder preprocessor"),
         }
+    }
+
+    /// The engine kwarg name of the processor output field `key`.
+    fn engine_key<'a>(&'a self, key: &'a str) -> &'a str {
+        self.metadata_field_names.get(key).map_or(key, String::as_str)
     }
 
     fn field_layout_for(&self, key: &str) -> Option<&FieldLayout> {
@@ -662,13 +679,20 @@ impl MultimodalModelInfo {
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
+        let metadata_field_names = registry.metadata_field_names(&context.metadata());
         let (image, video) = Self::resolve_vision_lanes(
             &context,
             model_spec,
             preprocessor_config,
             video_preprocessor_config,
+            &metadata_field_names,
         )?;
-        let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
+        let audio = Self::resolve_audio_lane(
+            &context,
+            model_spec,
+            &audio_preprocessor_config,
+            &metadata_field_names,
+        )?;
 
         // The engine accepts the modalities the spec declares for this
         // checkpoint (read from its config), except those limited to 0.
@@ -791,6 +815,7 @@ impl MultimodalModelInfo {
         raw_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: PreProcessorConfig,
         video_preprocessor_config: PreProcessorConfig,
+        metadata_field_names: &HashMap<String, String>,
     ) -> Result<(Option<VisionModalitySupport>, Option<VisionModalitySupport>)> {
         // Warn and disable the modality if the placeholder resolution fails.
         let resolve_placeholder =
@@ -811,7 +836,11 @@ impl MultimodalModelInfo {
             context
                 .resolve_vision_processor(raw_spec, &preprocessor_config, Modality::Image)?
                 .map(|processor| VisionModalitySupport {
-                    spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Image),
+                    spec: ResolvedMultimodalSpec::new(
+                        raw_spec,
+                        Modality::Image,
+                        metadata_field_names,
+                    ),
                     placeholder,
                     processor,
                     config: preprocessor_config,
@@ -839,7 +868,11 @@ impl MultimodalModelInfo {
                         Modality::Video,
                     )?
                     .map(|processor| VisionModalitySupport {
-                        spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Video),
+                        spec: ResolvedMultimodalSpec::new(
+                            raw_spec,
+                            Modality::Video,
+                            metadata_field_names,
+                        ),
                         placeholder,
                         processor,
                         config: video_preprocessor_config,
@@ -857,6 +890,7 @@ impl MultimodalModelInfo {
         context: &MultimodalModelContext,
         raw_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: &PreProcessorConfig,
+        metadata_field_names: &HashMap<String, String>,
     ) -> Result<Option<AudioModalitySupport>> {
         if !raw_spec.modality_limits(&context.metadata())?.contains_key(&Modality::Audio) {
             return Ok(None);
@@ -872,7 +906,7 @@ impl MultimodalModelInfo {
             return Ok(None);
         };
         Ok(Some(AudioModalitySupport {
-            spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Audio),
+            spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Audio, metadata_field_names),
             placeholder: ResolvedPlaceholder::resolve(raw_spec, context, Modality::Audio)?,
             processor,
         }))
@@ -2836,7 +2870,7 @@ mod tests {
         let raw = context
             .resolve_model_spec(&models::test_helpers::builtin())
             .expect("deepseek_v41 spec should resolve");
-        let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
+        let spec = ResolvedMultimodalSpec::new(raw, Modality::Image, &HashMap::new());
 
         assert_eq!(spec.primary_key(), "patches");
         assert!(matches!(

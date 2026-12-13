@@ -61,7 +61,7 @@ pub(super) fn build_batched_items(
             };
 
             data.insert(
-                key.clone(),
+                spec.engine_key(key).to_string(),
                 MmFieldElem {
                     data: Some(value),
                     field,

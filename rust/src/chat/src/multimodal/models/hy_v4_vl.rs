@@ -1436,7 +1436,7 @@ mod tests {
         let images = [solid_rgb(512, 512), solid_rgb(1024, 512)];
         let preprocessed = processor.preprocess(&images.each_ref()).unwrap();
 
-        let spec = ResolvedMultimodalSpec::new(&Hy4VLSpec, Modality::Image);
+        let spec = ResolvedMultimodalSpec::new(&Hy4VLSpec, Modality::Image, &HashMap::new());
         let items = item::build_batched_items(
             &spec,
             preprocessed,

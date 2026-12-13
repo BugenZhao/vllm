@@ -8,8 +8,9 @@
 //! `llm-multimodal` registry. Once `llm-multimodal` supports a model, delete
 //! its entry in the same change that bumps the dependency.
 //!
-//! The default item limits hold vLLM's own per-model serving defaults, which
-//! stay here whichever crate provides the spec.
+//! The default item limits hold vLLM's own per-model serving defaults, and the
+//! metadata field names what vLLM's models read. Both stay here whichever crate
+//! provides the spec.
 
 use super::{MmModality, MultimodalRegistry};
 
@@ -18,8 +19,8 @@ mod inkling2;
 mod muse_spark;
 mod step3_vl;
 
-/// Register the built-in multimodal specs, model type aliases, and default
-/// item limits.
+/// Register the built-in multimodal specs, model type aliases, default item
+/// limits, and metadata field names.
 pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     // Specs for models that `llm-multimodal` does not have yet, one model per
     // submodule.
@@ -47,6 +48,11 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     ] {
         registry.set_default_item_limit(model_type, MmModality::Video, 32);
     }
+
+    // Qwen2.5-VL scales temporal M-RoPE positions by the seconds each temporal
+    // patch spans. Qwen2-VL shares the spec but does not: its engine model
+    // would scale too if it got this name.
+    registry.rename_metadata_field("qwen2_5_vl", "video_second_per_grid", "second_per_grid_ts");
 }
 
 /// Ported from `llm-multimodal`'s `registry::test_helpers`, which is

@@ -239,7 +239,7 @@ fn build_video_item(
         };
 
         data.insert(
-            key,
+            support.spec.engine_key(&key).to_string(),
             MmFieldElem {
                 data: Some(value),
                 field,
@@ -258,6 +258,7 @@ mod tests {
     use llm_multimodal::ModelSpecificValue;
     use ndarray::ArrayD;
     use vllm_engine_core_client::protocol::multimodal::MmKwargValue;
+    use vllm_engine_core_client::protocol::tensor::WireTensor;
 
     use super::super::tests::{
         QWEN3_IMAGE_PAD_ID, QWEN3_VIDEO_PAD_ID, qwen3_vl_info, qwen3_vl_tokenizer,
@@ -395,6 +396,58 @@ mod tests {
         assert_eq!(grid_tensor.shape, vec![3]);
 
         assert_eq!(item.mm_hash, "<hash>");
+    }
+
+    /// Qwen2.5-VL and Qwen2-VL share one spec, but only Qwen2.5-VL's Python
+    /// processor sends the seconds per temporal patch as `second_per_grid_ts`;
+    /// either engine model scales the temporal positions by a field so named.
+    #[tokio::test]
+    async fn seconds_per_grid_reach_the_engine_by_name_for_qwen2_5_vl_only() {
+        use image::{DynamicImage, RgbImage};
+        use serde_json::json;
+
+        use super::super::tests::test_info;
+
+        let item = async |model_type: &str| {
+            let config = json!({
+                "model_type": model_type,
+                "image_token_id": QWEN3_IMAGE_PAD_ID,
+                "video_token_id": QWEN3_VIDEO_PAD_ID,
+            });
+            let info = test_info(model_type, config, qwen3_vl_tokenizer());
+            // Temporal patches of two frames sampled at 8 fps span 0.25 s.
+            let clip = VideoClip::new_with_sample_fps(
+                vec![DynamicImage::ImageRgb8(RgbImage::new(56, 56)); 4],
+                bytes::Bytes::new(),
+                VideoSource::InlineBytes,
+                "<hash>".to_string(),
+                8.0,
+            );
+            let (_, item) = info
+                .preprocess_video_item(
+                    info.video.as_ref().unwrap(),
+                    Arc::new(clip),
+                    "content:<hash>".to_string(),
+                    ModelDtype::Float32,
+                )
+                .await
+                .unwrap();
+            item.data
+        };
+        let seconds = |keep_on_cpu| MmFieldElem {
+            data: Some(MmKwargValue::Tensor(
+                WireTensor::from_f32(vec![], vec![0.25]).unwrap(),
+            )),
+            field: MmField::Batched(MmBatchedField { keep_on_cpu }),
+        };
+
+        let qwen2_5 = item("qwen2_5_vl").await;
+        assert_eq!(qwen2_5.get("second_per_grid_ts"), Some(&seconds(true)));
+        assert_eq!(qwen2_5.get("video_second_per_grid"), None);
+
+        let qwen2 = item("qwen2_vl").await;
+        assert_eq!(qwen2.get("second_per_grid_ts"), None);
+        assert_eq!(qwen2.get("video_second_per_grid"), Some(&seconds(false)));
     }
 
     /// GLM-5.3-Flash stamps each temporal group with the whole second of its
