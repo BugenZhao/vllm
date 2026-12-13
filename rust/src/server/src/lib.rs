@@ -312,6 +312,15 @@ async fn connect_engine_core(
     .context("failed to connect to engine core")?;
     let server_info = ServerInfoSnapshot::new(config, engine_core, &client);
 
+    // Like Python, export the counters of every engine even without a cache. A
+    // cache has a single engine, which its lookups are attributed to.
+    for engine in client.engine_indices() {
+        let metrics = METRICS.mm_cache.resolve(client.model_name(), engine);
+        if let Some(cache) = mm_processor_cache {
+            cache.set_metrics(metrics);
+        }
+    }
+
     // The handshake is complete, so the engine world size (TP * PP) is known:
     // teach the shm cache its reader count before serving traffic. Until this
     // runs, all cache operations safely fall back to sending items inline.
