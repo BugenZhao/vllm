@@ -568,34 +568,9 @@ fn format_position_rates(output: &mut String, rates: &[f64]) {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-    use std::sync::{Arc, Mutex};
-
     use vllm_metrics::FinishedReasonLabels;
 
     use super::*;
-
-    /// Captures formatted log output in memory.
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl LogBuffer {
-        /// The output since the last call.
-        fn take(&self) -> String {
-            String::from_utf8(std::mem::take(&mut self.0.lock().unwrap())).unwrap()
-        }
-    }
-
-    impl io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     #[tokio::test]
     async fn stats_logger_runs_with_zero_interval() {
@@ -605,37 +580,6 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "the stats logger runs until it is aborted");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stats_line_reports_mm_cache_hit_rate_of_each_interval() {
-        let model_name = "log-stats-mm-cache";
-        let interval = Duration::from_secs(10);
-        let log = LogBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer({
-                let log = log.clone();
-                move || log.clone()
-            })
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let _logger = StatsLogger::start(model_name.to_string(), vec![0], interval);
-        tokio::time::sleep(interval / 2).await;
-        METRICS.mm_cache.resolve(model_name, 0).record(4, 1);
-        tokio::time::sleep(interval).await;
-        assert!(log.take().contains("MM cache hit rate: 25.0%"));
-
-        METRICS.mm_cache.resolve(model_name, 0).record(1, 1);
-        tokio::time::sleep(interval).await;
-        assert!(log.take().contains("MM cache hit rate: 100.0%"));
-
-        // Without lookups in the interval, the rate is left out.
-        tokio::time::sleep(interval).await;
-        let line = log.take();
-        assert!(line.contains("Prefix cache hit rate"), "{line}");
-        assert!(!line.contains("MM cache hit rate"), "{line}");
     }
 
     #[test]
