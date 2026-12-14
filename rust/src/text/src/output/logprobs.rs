@@ -16,10 +16,31 @@ pub struct DecodedTokenLogprob {
     /// Best-effort decoded token string for this candidate; empty when the
     /// request outputs no text.
     pub token: String,
+    /// Raw bytes this candidate contributes to decoded text, so tokens that
+    /// split a multi-byte character join back into it. Backends without
+    /// per-token bytes give the UTF-8 of `token`, where a partial character is
+    /// U+FFFD.
+    pub bytes: Vec<u8>,
     /// Log probability of this token candidate.
     pub logprob: f32,
     /// Vocabulary rank of this token candidate.
     pub rank: u32,
+}
+
+impl DecodedTokenLogprob {
+    /// A test candidate whose bytes are the UTF-8 of `token`, as from a backend
+    /// without per-token bytes.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_text(token_id: u32, token: impl Into<String>, logprob: f32, rank: u32) -> Self {
+        let token = token.into();
+        Self {
+            token_id,
+            bytes: token.clone().into_bytes(),
+            token,
+            logprob,
+            rank,
+        }
+    }
 }
 
 /// One position's decoded token candidates and their logprobs.
@@ -120,9 +141,10 @@ fn decode_position_logprobs<T: Tokenizer + ?Sized>(
             .entries
             .iter()
             .map(|entry| {
-                decode_token(tokenizer, entry.token_id).map(|token| DecodedTokenLogprob {
+                decode_token(tokenizer, entry.token_id).map(|(token, bytes)| DecodedTokenLogprob {
                     token_id: entry.token_id,
                     token,
+                    bytes,
                     logprob: entry.logprob,
                     rank: entry.rank,
                 })
@@ -131,19 +153,25 @@ fn decode_position_logprobs<T: Tokenizer + ?Sized>(
     })
 }
 
-/// Decode one logprob token on its own.
+/// Decode one logprob token on its own, with its raw bytes.
 ///
 /// Special tokens keep their spelling whatever the request's
 /// `skip_special_tokens`, which only applies to the output text, like Python's
 /// `convert_ids_list_to_tokens`. Without a tokenizer the request outputs no
-/// text, so the token string stays empty.
+/// text, so the token string and bytes stay empty.
 fn decode_token<T: Tokenizer + ?Sized>(
     tokenizer: Option<&T>,
     token_id: u32,
-) -> vllm_tokenizer::Result<String> {
-    tokenizer.map_or(Ok(String::new()), |tokenizer| {
-        tokenizer.decode_token(token_id)
-    })
+) -> vllm_tokenizer::Result<(String, Vec<u8>)> {
+    let Some(tokenizer) = tokenizer else {
+        return Ok(Default::default());
+    };
+    // Where a backend has per-token bytes, its token string is their lossy UTF-8.
+    if let Some(bytes) = tokenizer.token_bytes(token_id) {
+        return Ok((String::from_utf8_lossy(&bytes).into_owned(), bytes));
+    }
+    let token = tokenizer.decode_token(token_id)?;
+    Ok((token.clone(), token.into_bytes()))
 }
 
 #[cfg(test)]
@@ -180,22 +208,51 @@ mod tests {
             DecodedLogprobs {
                 positions: vec![DecodedPositionLogprobs {
                     entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'a' as u32,
-                            token: "a".to_string(),
-                            logprob: -0.1,
-                            rank: 3,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'b' as u32,
-                            token: "b".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
+                        DecodedTokenLogprob::from_text(b'a' as u32, "a", -0.1, 3),
+                        DecodedTokenLogprob::from_text(b'b' as u32, "b", -0.2, 1),
                     ],
                 }],
             }
         );
+    }
+
+    /// Candidates carry their raw bytes where the backend has them, with the
+    /// token string their lossy UTF-8; otherwise the UTF-8 of the token string.
+    #[test]
+    fn decode_logprobs_carries_raw_token_bytes() {
+        // 你 = E4 BD A0, one byte per token; 300 is the character U+FFFD.
+        let tokenizer = TestTokenizer::new().with_regular_token("\u{FFFD}", 300);
+        let logprobs = Logprobs {
+            positions: vec![PositionLogprobs {
+                entries: [0xe4, 300, u32::from(b'a')]
+                    .into_iter()
+                    .map(|token_id| TokenLogprob {
+                        token_id,
+                        logprob: -0.1,
+                        rank: 1,
+                    })
+                    .collect(),
+            }],
+        };
+        let decoded = |tokenizer: Option<&dyn Tokenizer>| {
+            let decoded = decode_logprobs(tokenizer, &logprobs).unwrap();
+            decoded.positions[0]
+                .entries
+                .iter()
+                .map(|entry| (entry.token.clone(), entry.bytes.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let replacement = "\u{FFFD}".to_string();
+        assert_eq!(
+            decoded(Some(&tokenizer)),
+            [
+                (replacement.clone(), vec![0xe4]),
+                (replacement.clone(), replacement.clone().into_bytes()),
+                ("a".to_string(), b"a".to_vec()),
+            ]
+        );
+        assert_eq!(decoded(None), vec![Default::default(); 3]);
     }
 
     fn metaspace_tokenizer(sequenced: bool) -> HuggingFaceTokenizer {
@@ -295,6 +352,13 @@ mod tests {
                 [" the", "the", " ", "  "],
                 "sequenced={sequenced}",
             );
+            // Metaspace has no per-token bytes: they are the token string's.
+            assert!(
+                decoded.positions[0]
+                    .entries
+                    .iter()
+                    .all(|entry| entry.bytes == entry.token.as_bytes())
+            );
         }
     }
 
@@ -336,12 +400,7 @@ mod tests {
                 first_token_id: b'p' as u32,
                 first_token: "p".to_string(),
                 scored_positions: vec![DecodedPositionLogprobs {
-                    entries: vec![DecodedTokenLogprob {
-                        token_id: b'x' as u32,
-                        token: "x".to_string(),
-                        logprob: -0.4,
-                        rank: 1,
-                    }],
+                    entries: vec![DecodedTokenLogprob::from_text(b'x' as u32, "x", -0.4, 1)],
                 }],
             }
         );

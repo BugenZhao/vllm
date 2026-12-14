@@ -72,6 +72,17 @@ pub trait Tokenizer: Send + Sync {
         self.decode(&[token_id], false)
     }
 
+    /// Return the raw bytes one token ID contributes to decoded text.
+    ///
+    /// Only backends whose decode is the lossy UTF-8 of their tokens' bytes
+    /// joined in order (byte-level BPE, tiktoken) implement this; a token's
+    /// bytes may then hold part of a multi-byte character, and
+    /// [`Self::decode_token`] is their lossy UTF-8. Special tokens give their
+    /// spelling. `None` for other backends and for IDs without a token.
+    fn token_bytes(&self, _token_id: u32) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Convert one token string into a token ID, returning `None` if the token
     /// is not in the tokenizer vocabulary.
     fn token_to_id(&self, token: &str) -> Option<u32>;
