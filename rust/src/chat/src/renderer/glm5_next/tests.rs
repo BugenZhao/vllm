@@ -13,7 +13,8 @@ use super::{Glm5NextChatRenderer, encoding};
 use crate::renderer::hf::{ChatTemplateContentFormatOption, HfChatRenderer, MultimodalRenderInfo};
 use crate::renderer::prompt_writer::{PromptWriter, SpecialTokenizer};
 use crate::renderer::test_utils::{
-    assert_tool_search_keeps_prompt_prefix, loaded_tool_search_request,
+    assert_removal_keeps_referenced_tool, assert_tool_search_keeps_prompt_prefix,
+    loaded_tool_search_request,
 };
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
@@ -349,6 +350,20 @@ fn tools_loaded_by_tool_search_expand_like_declared_deferred_tools() {
     for (name, template) in CHECKPOINT_TEMPLATES {
         let hf = hf_renderer(template).render(&declared).unwrap().prompt;
         assert_eq!(prompt, hf.into_text().unwrap(), "{name}");
+    }
+}
+
+#[test]
+fn removed_tools_still_expand_where_a_result_references_them() {
+    let native = Glm5NextChatRenderer::default();
+    assert_removal_keeps_referenced_tool(|request| {
+        native.render(request).unwrap().prompt.into_text().unwrap()
+    });
+    for (_, template) in CHECKPOINT_TEMPLATES {
+        let hf = hf_renderer(template);
+        assert_removal_keeps_referenced_tool(|request| {
+            hf.render(request).unwrap().prompt.into_text().unwrap()
+        });
     }
 }
 

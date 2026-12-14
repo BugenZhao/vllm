@@ -276,8 +276,11 @@ impl HfChatRenderer {
             None
         };
 
-        let tools =
-            (!request.listed_tools().is_empty()).then(|| to_template_tools(request.listed_tools()));
+        let mut tools = to_template_tools(request.listed_tools());
+        if effective_template.renders_tool_references(content_format) {
+            tools.extend(to_template_tools(&request.referenced_removed_tools()));
+        }
+        let tools = (!tools.is_empty()).then_some(tools);
         trace!(
             message_count = messages.len(),
             ?content_format,
@@ -569,7 +572,8 @@ fn to_template_content(
 /// such as Claude Code send tool results as text parts.
 ///
 /// A template that renders tool references expands them from `tools`, so a
-/// result keeps its references only when every tool they name is listed there.
+/// result keeps its references only when every tool they name is there: the
+/// listed tools, and the removed ones this history references.
 /// Otherwise they all become the tools' schema lines, never both forms in one
 /// result: GLM-5.3 renders only the references when the first part is one.
 fn to_template_tool_content(
@@ -579,8 +583,13 @@ fn to_template_tool_content(
     renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateContent> {
-    let listed = |name: &str| tool_context.listed_tools().iter().any(|tool| tool.name == name);
-    let content = if renders_tool_references && content.tool_references().all(listed) {
+    let in_template_tools = |name: &str| {
+        [tool_context.listed_tools(), tool_context.removed_tools()]
+            .into_iter()
+            .flatten()
+            .any(|tool| tool.name == name)
+    };
+    let content = if renders_tool_references && content.tool_references().all(in_template_tools) {
         Cow::Borrowed(content)
     } else {
         content.tool_references_as_schema_lines(tool_context)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -431,4 +431,17 @@ pub(crate) fn assert_tool_search_keeps_prompt_prefix(
         "prompt before the search:\n{before}\nafter:\n{after}"
     );
     after
+}
+
+/// Removing a deferred tool that a search result references changes nothing in
+/// the prompt: it was never listed up front, and the result keeps its
+/// definition.
+pub(crate) fn assert_removal_keeps_referenced_tool(render: impl Fn(&ChatRequest) -> String) {
+    let request = tool_search_request(&["get_weather"]);
+    let mut removed = request.clone();
+    removed.tool_context = removed
+        .tool_context
+        .remove_tools(&HashSet::from(["get_weather".to_string()]))
+        .unwrap();
+    assert_eq!(render(&removed), render(&request));
 }

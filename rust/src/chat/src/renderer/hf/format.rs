@@ -306,10 +306,10 @@ impl ContentCapabilities {
 }
 
 /// Whether the template renders `tool_reference` parts, as GLM-5.3's prints
-/// each referenced tool's definition from `tools`: a tool result referencing a
-/// deferred tool must print that tool's description more often than the same
-/// result as text. Python only checks the source for "tool_reference", which
-/// a template may mention without expanding the part.
+/// each referenced tool's definition from `tools`: a deferred tool's
+/// description must be printed for a tool result referencing it, and not for
+/// the same result as text. Python only checks the source for
+/// "tool_reference", which a template may mention without expanding the part.
 pub(super) fn renders_tool_references(
     render: &impl Fn(TemplateContext<'_>) -> Result<String, TemplateError>,
     ctx: &ProbeContext<'_>,
@@ -336,7 +336,7 @@ pub(super) fn renders_tool_references(
         TemplateContentPart::ToolReference { name },
     ]));
     let unreferenced = descriptions(text_parts(&[PROBE_TOOL]));
-    matches!((referenced, unreferenced), (Some(referenced), Some(unreferenced)) if referenced > unreferenced)
+    matches!((referenced, unreferenced), (Some(1..), Some(0)))
 }
 
 /// A user turn, an assistant call of the probe tool, and the call's result.
@@ -805,6 +805,12 @@ mod tests {
                 "names_reference",
                 "{%- for m in messages %}{%- if m.content is not string and m.content[0].type == 'tool_reference' %}<ref>{{ m.content[0].name }}</ref>{%- else %}{{ m.content }}{%- endif %}{%- endfor %}{%- for t in tools %}{{ t.function.description }}{%- endfor %}",
             ),
+            // Lists deferred tools, so `tools` cannot carry a tool that is
+            // only referenced.
+            (
+                "lists_deferred",
+                "{%- for m in messages %}{%- if m.content is not string and m.content[0].type == 'tool_reference' %}{{ tools[0].function.description }}{%- else %}{{ m.content }}{%- endif %}{%- endfor %}{%- for t in tools %}{{ t.function.description }}{%- endfor %}",
+            ),
         ];
         let summary = cases
             .iter()
@@ -826,7 +832,8 @@ mod tests {
         expect![[r#"
             glm_5_3: true
             qwen3: false
-            names_reference: false"#]]
+            names_reference: false
+            lists_deferred: false"#]]
         .assert_eq(&summary);
     }
 }

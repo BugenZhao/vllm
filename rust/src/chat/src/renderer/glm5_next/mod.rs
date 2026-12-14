@@ -67,7 +67,8 @@ impl ChatRenderer for Glm5NextChatRenderer {
             kwargs.insert("reasoning_effort".into(), serde_json::json!(effort));
         }
         let messages = encoding::messages(&request.messages);
-        let tools = encoding::tools(request.listed_tools(), request.loaded_tools());
+        let mut tools = encoding::tools(request.listed_tools(), request.loaded_tools());
+        tools.extend(encoding::tools(&[], &request.referenced_removed_tools()));
         let mut out = PromptWriter::new(self.tokenizer.as_deref());
         let media_order = encoding::render_into(
             &mut out,

@@ -1172,7 +1172,7 @@ async fn log_outputs_logs_messages_tool_calls_and_stream_deltas() {
 /// message with the tools it carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn messages_attach_added_tools_to_their_system_message() {
+async fn messages_tool_changes_update_the_list_and_their_message() {
     let backend = hf_chat_backend(concat!(
         "{% macro names(tools) %}{% for t in tools or [] %}{{ t.function.name }}",
         "{% if t.function.description %}({{ t.function.description }}){% endif %}",
@@ -1200,6 +1200,10 @@ async fn messages_attach_added_tools_to_their_system_message() {
         json!({"type": "tool_addition", "tool": {"type": "tool_definition", "definition":
             {"name": name, "description": description, "input_schema": {}}}})
     };
+    let removal = |name: &str| {
+        json!({"type": "tool_removal", "cache_control": {"type": "ephemeral"},
+            "tool": {"type": "tool_reference", "name": name}})
+    };
     for (first, second, expected) in [
         // A deferred tool named by reference is loaded at the message.
         (
@@ -1224,6 +1228,28 @@ async fn messages_attach_added_tools_to_their_system_message() {
             json!([definition("lookup", "v1")]),
             json!([definition("lookup", "v2"), definition("get_weather", "v2")]),
             "search?,lookup(v2),get_weather(v2),|user:Hi[];system:[lookup(v2),get_weather(v2),];",
+        ),
+        // A removed tool leaves the list; the message that declared it keeps it.
+        (
+            json!([definition("lookup", "v1")]),
+            json!([text("Gone."), removal("lookup"), removal("get_weather")]),
+            "search?,|user:Hi[];system:[lookup(v1),];system:Gone.[];",
+        ),
+        // Adding removed tools back unchanged leaves them where they were.
+        (
+            json!([
+                definition("lookup", "v1"),
+                removal("lookup"),
+                removal("get_weather")
+            ]),
+            json!([definition("lookup", "v1"), reference("get_weather")]),
+            "get_weather,search?,lookup(v1),|user:Hi[];system:[lookup(v1),];",
+        ),
+        // A removed tool comes back with a new definition at the new message.
+        (
+            json!([definition("lookup", "v1"), removal("lookup")]),
+            json!([definition("lookup", "v2")]),
+            "get_weather,search?,lookup(v2),|user:Hi[];system:[lookup(v2),];",
         ),
     ] {
         let body = json!({"model": "render-model", "max_tokens": 1,
@@ -1261,7 +1287,12 @@ async fn messages_reject_invalid_tool_changes() {
         (
             "system",
             json!({"type": "tool_removal", "tool": reference}),
-            "unknown variant `tool_removal`",
+            "tool_removal references tool 'unknown', which is not declared",
+        ),
+        (
+            "system",
+            json!({"type": "tool_removal", "tool": definition}),
+            "unknown variant `tool_definition`",
         ),
         (
             "user",
@@ -1279,4 +1310,19 @@ async fn messages_reject_invalid_tool_changes() {
         let message = response["error"]["message"].as_str().unwrap();
         assert!(message.contains(expected_error), "{message}");
     }
+
+    // A removed tool cannot be forced.
+    let mut body = messages_request();
+    body["tools"] = json!([weather_tool()]);
+    body["tool_choice"] = json!({"type": "tool", "name": "get_weather"});
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "system", "content": [
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "get_weather"}}
+        ]}));
+    let (status, response) = post_json(&mut app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains("`get_weather` was not found"), "{message}");
 }
