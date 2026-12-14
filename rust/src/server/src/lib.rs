@@ -312,15 +312,6 @@ async fn connect_engine_core(
     .context("failed to connect to engine core")?;
     let server_info = ServerInfoSnapshot::new(config, engine_core, &client);
 
-    // Like Python, export the counters of every engine even without a cache. A
-    // cache has a single engine, which its lookups are attributed to.
-    for engine in client.engine_indices() {
-        let metrics = METRICS.mm_cache.resolve(client.model_name(), engine);
-        if let Some(cache) = mm_processor_cache {
-            cache.set_metrics(metrics);
-        }
-    }
-
     // The handshake is complete, so the engine world size (TP * PP) is known:
     // teach the shm cache its reader count before serving traffic. Until this
     // runs, all cache operations safely fall back to sending items inline.
@@ -333,6 +324,9 @@ async fn connect_engine_core(
             let n_readers = engine.world_size as u32;
             info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
             cache.set_n_readers(n_readers);
+            // Only one engine is connected when there is a cache to share.
+            let index = client.engine_indices()[0];
+            cache.set_metrics(METRICS.mm_cache.resolve(client.model_name(), index));
             mm_handouts = Some(Arc::clone(cache) as Arc<dyn MmHandouts>);
         } else {
             warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");

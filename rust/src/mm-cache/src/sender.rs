@@ -231,9 +231,6 @@ impl<Entry: MmCacheEntry> MmCachePins<Entry> {
     /// Record that the request looked up `queries` media items in this cache
     /// and `hits` of them were cached.
     pub fn record_lookups(&self, queries: usize, hits: usize) {
-        if self.cache.n_readers() == 0 {
-            return;
-        }
         if let Some(metrics) = self.cache.metrics.get() {
             metrics.record(queries as u64, hits as u64);
         }
@@ -488,17 +485,6 @@ mod tests {
         assert_eq!(returned, item);
         assert!(!cache.is_cached("hash-a"));
         assert_eq!(cache.cached_len(), 0);
-
-        // An unused cache counts no lookups.
-        let metrics = vllm_metrics::Metrics::new();
-        cache.set_metrics(metrics.mm_cache.resolve("model", 0));
-        cache.pins().record_lookups(1, 0);
-        assert!(
-            metrics
-                .render()
-                .unwrap()
-                .contains("vllm:mm_cache_queries_total{model_name=\"model\",engine=\"0\"} 0\n")
-        );
     }
 
     #[test]

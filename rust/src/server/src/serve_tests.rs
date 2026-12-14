@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +28,7 @@ use crate::config::{
     AccessLogConfig, ApiServerOptions, CoordinatorMode, CorsConfig, EngineCoreConfig,
     HttpListenerMode, ServerConfig,
 };
-use crate::{LlmSource, MmProcessorCache, Server, connect_engine_core};
+use crate::{LlmSource, Server, connect_engine_core};
 
 /// An `Llm` that cannot take requests, fails for good when its generation
 /// readiness is checked, and records whether it was shut down.
@@ -259,32 +258,30 @@ async fn engine_death_answers_in_flight_requests_before_exit() {
     assert_eq!(error.to_string(), "LLM became permanently unhealthy");
 }
 
-/// Connect to mock engines of the given `ranks` as the server does, sharing
-/// `cache` with them, and label their metrics with `model_name`.
-async fn connect_mock_engines(
-    ranks: Range<u16>,
-    cache: Option<&Arc<MmProcessorCache>>,
-    model_name: &str,
-) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
+    let cache = MmProcessorShmCache::create(MmCacheConfig {
+        shm_name: MmCacheConfig::unique_shm_name(),
+        data_buffer_size: 1 << 20,
+        max_object_size: 1 << 16,
+    })
+    .expect("create shm cache");
+    let cache = Arc::new(cache);
+
     let ipc = IpcNamespace::new().expect("create ipc namespace");
     let handshake_address = ipc.handshake_endpoint();
-    let engines: Vec<_> = ranks
-        .clone()
-        .map(|index| {
-            spawn_mock_engine_task(
-                handshake_address.clone(),
-                EngineId::from_engine_index(index),
-                |_dealer, _push| Box::pin(async {}),
-            )
-        })
-        .collect();
+    let (shutdown, engine) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        EngineId::from_engine_index(3),
+        |_dealer, _push| Box::pin(async {}),
+    );
     let engine_core = EngineCoreConfig {
         transport_mode: TransportMode::HandshakeOwner {
             handshake_address,
             advertised_host: "127.0.0.1".to_string(),
-            engine_start_index: ranks.start.into(),
-            engine_count: ranks.len(),
-            data_parallel_size: ranks.end.into(),
+            engine_start_index: 3,
+            engine_count: 1,
+            data_parallel_size: 4,
             ready_timeout: Duration::from_secs(10),
             local_input_address: Some(ipc.input_endpoint()),
             local_output_address: Some(ipc.output_endpoint()),
@@ -302,51 +299,30 @@ async fn connect_mock_engines(
         profiler: None,
     };
     let config = server_config(Path::new("model"), Path::new("server.sock"));
-    let (llm, _) = connect_engine_core(&config, &engine_core, cache, false, model_name.to_string())
-        .await
-        .expect("connect to the mock engines");
-    for (shutdown, engine) in engines {
-        let _ = shutdown.send(());
-        engine.await.expect("mock engine task");
-    }
-    Box::new(llm).shutdown().await.expect("shut down");
-}
+    let model_name = "with-mm-cache";
+    let (llm, _) = connect_engine_core(
+        &config,
+        &engine_core,
+        Some(&cache),
+        false,
+        model_name.to_string(),
+    )
+    .await
+    .expect("connect to the mock engine");
 
-/// The multimodal cache series labeled with `model_name`, sorted.
-fn mm_cache_series(model_name: &str) -> String {
+    cache.pins().record_lookups(3, 1);
     let rendered = METRICS.render().expect("render metrics");
     let mut series: Vec<_> = rendered
         .lines()
         .filter(|line| line.starts_with("vllm:mm_cache_") && line.contains(model_name))
         .collect();
     series.sort_unstable();
-    series.join("\n")
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mm_cache_metrics_are_zero_for_every_engine_without_a_cache() {
-    connect_mock_engines(0..2, None, "no-mm-cache").await;
-    expect_test::expect![[r#"
-        vllm:mm_cache_hits_total{model_name="no-mm-cache",engine="0"} 0
-        vllm:mm_cache_hits_total{model_name="no-mm-cache",engine="1"} 0
-        vllm:mm_cache_queries_total{model_name="no-mm-cache",engine="0"} 0
-        vllm:mm_cache_queries_total{model_name="no-mm-cache",engine="1"} 0"#]]
-    .assert_eq(&mm_cache_series("no-mm-cache"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
-    let cache = MmProcessorShmCache::create(MmCacheConfig {
-        shm_name: MmCacheConfig::unique_shm_name(),
-        data_buffer_size: 1 << 20,
-        max_object_size: 1 << 16,
-    })
-    .expect("create shm cache");
-    let cache = Arc::new(cache);
-    connect_mock_engines(3..4, Some(&cache), "with-mm-cache").await;
-    cache.pins().record_lookups(3, 1);
     expect_test::expect![[r#"
         vllm:mm_cache_hits_total{model_name="with-mm-cache",engine="3"} 1
         vllm:mm_cache_queries_total{model_name="with-mm-cache",engine="3"} 3"#]]
-    .assert_eq(&mm_cache_series("with-mm-cache"));
+    .assert_eq(&series.join("\n"));
+
+    let _ = shutdown.send(());
+    engine.await.expect("mock engine task");
+    Box::new(llm).shutdown().await.expect("shut down");
 }
