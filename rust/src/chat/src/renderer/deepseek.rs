@@ -178,8 +178,12 @@ pub(super) fn render_request_with_media_order(
     if dialect == DsDialect::V41 {
         // As deepseek-recipe: V4.1 lists deferred tools only once a tool
         // search result references them, so at least one tool, request-level
-        // or message-scoped, must be listed.
-        if !request.listed_tools().is_empty() && request.listed_tools().iter().all(is_deferred) {
+        // or message-scoped, must be listed. Removing the last one later is
+        // fine: the conversation started with it.
+        if !request.listed_tools().is_empty()
+            && request.listed_tools().iter().all(is_deferred)
+            && request.tool_context.removed_tools().iter().all(is_deferred)
+        {
             return Err(Error::AllToolsDeferred);
         }
     }

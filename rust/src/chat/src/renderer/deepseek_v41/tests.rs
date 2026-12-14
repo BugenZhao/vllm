@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,8 +17,8 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
-    tool_search_request,
+    FixtureRequestOptions, assert_removal_keeps_referenced_tool,
+    assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool, tool_search_request,
 };
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode,
@@ -385,6 +386,11 @@ fn tools_loaded_by_tool_search_list_after_the_result() {
         {"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}<｜Assistant｜></think>"#]].assert_eq(result);
 }
 
+#[test]
+fn removed_tools_stay_listed_after_the_result() {
+    assert_removal_keeps_referenced_tool(render);
+}
+
 /// A reference to a tool already listed up front is listed again, and
 /// duplicates are kept, as deepseek-recipe does.
 #[test]
@@ -445,6 +451,14 @@ fn rejects_requests_whose_tools_are_all_deferred() {
     let prompt = render(&request);
     assert!(prompt.contains("\"name\": \"tool_search\""), "{prompt}");
     assert!(!prompt.contains("get_time"), "{prompt}");
+
+    // So is one that is removed later.
+    let mut request = tool_search_request(&["get_time"]);
+    request.tool_context = request
+        .tool_context
+        .remove_tools(&HashSet::from(["tool_search".to_string()]))
+        .unwrap();
+    assert!(!render(&request).contains("\"name\": \"tool_search\""));
 }
 
 fn image_part(uuid: &str) -> ChatContentPart {

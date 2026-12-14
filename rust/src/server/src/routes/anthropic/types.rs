@@ -142,6 +142,11 @@ pub(super) enum SystemBlock {
         #[expect(dead_code, reason = "Prefix caching is automatic")]
         cache_control: Option<IgnoredAny>,
     },
+    ToolRemoval {
+        tool: RemovedTool,
+        #[expect(dead_code, reason = "Prefix caching is automatic")]
+        cache_control: Option<IgnoredAny>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +154,12 @@ pub(super) enum SystemBlock {
 pub(super) enum AddedTool {
     ToolReference { name: String },
     ToolDefinition { definition: ClientTool },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum RemovedTool {
+    ToolReference { name: String },
 }
 
 #[derive(Debug, Deserialize)]
