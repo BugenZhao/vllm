@@ -2,14 +2,17 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::path::Path;
+use std::slice;
 use std::sync::{Arc, LazyLock};
 
 use fastokens::decoders::Decoder as FastokensDecoder;
 use fastokens::{AddedTokenPolicy, Tokenizer as FastokensTokenizer};
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tokenizers::{
-    AddedVocabulary, Model as _, OffsetType, PreTokenizer as _, PreTokenizerWrapper,
-    Tokenizer as HfTokenizer,
+    AddedVocabulary, Model as _, OffsetType, PreTokenizer as _, Tokenizer as HfTokenizer,
 };
 use tracing::{info, warn};
 
@@ -84,21 +87,149 @@ fn encode_hf_with_added_vocabulary(
     Ok(encoding.get_ids().to_vec())
 }
 
-/// Find the replacement character (SentencePiece's `▁`) of a Metaspace
-/// pre-tokenizer, alone or inside a `Sequence`, like Python's
-/// `get_leading_space_marker`. Decoding an isolated token strips its leading
-/// occurrence.
-fn leading_space_marker(tokenizer: &HfTokenizer) -> Option<char> {
-    let metaspace_replacement = |pre_tokenizer: &PreTokenizerWrapper| match pre_tokenizer {
-        PreTokenizerWrapper::Metaspace(metaspace) => Some(metaspace.get_replacement()),
-        _ => None,
-    };
-    match tokenizer.get_pre_tokenizer()? {
-        PreTokenizerWrapper::Sequence(sequence) => {
-            sequence.as_ref().iter().find_map(metaspace_replacement)
+/// A `tokenizer.json` pre-tokenizer, as far as [`leading_space_marker`] reads it.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum PreTokenizerStep {
+    Metaspace {
+        replacement: char,
+    },
+    Sequence {
+        pretokenizers: Vec<PreTokenizerStep>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// A `tokenizer.json` normalizer, as far as [`leading_space_marker`] reads it.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum NormalizerStep {
+    Prepend {
+        prepend: String,
+    },
+    Sequence {
+        normalizers: Vec<NormalizerStep>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// A `tokenizer.json` decoder, as far as [`leading_space_marker`] reads it.
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum DecoderStep {
+    Replace {
+        pattern: ReplacePattern,
+        content: String,
+    },
+    ByteFallback,
+    Fuse,
+    Strip {
+        content: char,
+        start: usize,
+    },
+    Sequence {
+        decoders: Vec<DecoderStep>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+enum ReplacePattern {
+    String(String),
+    Regex(IgnoredAny),
+}
+
+impl PreTokenizerStep {
+    fn steps(&self) -> &[Self] {
+        match self {
+            Self::Sequence { pretokenizers } => pretokenizers,
+            step => slice::from_ref(step),
         }
-        pre_tokenizer => metaspace_replacement(pre_tokenizer),
     }
+}
+
+impl NormalizerStep {
+    fn steps(&self) -> &[Self] {
+        match self {
+            Self::Sequence { normalizers } => normalizers,
+            step => slice::from_ref(step),
+        }
+    }
+}
+
+impl DecoderStep {
+    fn steps(&self) -> &[Self] {
+        match self {
+            Self::Sequence { decoders } => decoders,
+            step => slice::from_ref(step),
+        }
+    }
+}
+
+/// Find the space marker (SentencePiece's `▁`) whose leading occurrence
+/// decoding an isolated token strips, like Python's `get_leading_space_marker`:
+/// the replacement of a Metaspace pre-tokenizer, or, in older Llama-style
+/// files, a `Prepend` normalizer whose decoder turns the marker back into a
+/// space and strips the first one.
+///
+/// Read from `tokenizer.json` rather than the loaded tokenizer, because
+/// fastokens, which loads the `Prepend` layout, keeps the strings of its
+/// `Prepend` normalizer and `Replace` decoder private.
+fn leading_space_marker(tokenizer_json: &Value) -> Option<char> {
+    fn component<T: DeserializeOwned>(tokenizer_json: &Value, key: &str) -> Option<T> {
+        T::deserialize(tokenizer_json.get(key)?).ok()
+    }
+
+    let metaspace =
+        component::<PreTokenizerStep>(tokenizer_json, "pre_tokenizer").and_then(|pre_tokenizer| {
+            pre_tokenizer.steps().iter().find_map(|step| match step {
+                PreTokenizerStep::Metaspace { replacement } => Some(*replacement),
+                _ => None,
+            })
+        });
+    metaspace.or_else(|| {
+        let normalizer = component::<NormalizerStep>(tokenizer_json, "normalizer")?;
+        let prepend = normalizer.steps().iter().find_map(|step| match step {
+            NormalizerStep::Prepend { prepend } => Some(prepend),
+            _ => None,
+        })?;
+        let mut chars = prepend.chars();
+        let (Some(marker), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        let decoder = component::<DecoderStep>(tokenizer_json, "decoder")?;
+        decoder_strips_marker(&decoder, marker).then_some(marker)
+    })
+}
+
+/// Whether decoding turns `marker` into a space and strips the first one. A
+/// `Prepend` normalizer only describes encoding, so only the decoder layout of
+/// Llama-style files qualifies: `Replace(marker -> " ")`, then only steps that
+/// keep spaces, then `Strip(" ")` at the start. Any other step could add or
+/// remove the space.
+fn decoder_strips_marker(decoder: &DecoderStep, marker: char) -> bool {
+    let [first, middle @ .., last] = decoder.steps() else {
+        return false;
+    };
+    let replaces_marker = matches!(
+        first,
+        DecoderStep::Replace { pattern: ReplacePattern::String(pattern), content }
+            if pattern.chars().eq([marker]) && content == " "
+    );
+    let keeps_spaces = middle
+        .iter()
+        .all(|step| matches!(step, DecoderStep::ByteFallback | DecoderStep::Fuse));
+    let strips_first_space = matches!(
+        last,
+        DecoderStep::Strip {
+            content: ' ',
+            start: 1..
+        }
+    );
+    replaces_marker && keeps_spaces && strips_first_space
 }
 
 fn restore_leading_spaces(raw_token: &str, decoded: String, marker: char) -> String {
@@ -129,7 +260,7 @@ pub struct HuggingFaceTokenizer {
 }
 
 impl HuggingFaceTokenizer {
-    fn from_hf_backend(tokenizer: HfTokenizer) -> Self {
+    fn from_hf_backend(tokenizer: HfTokenizer, leading_space_marker: Option<char>) -> Self {
         let added_vocab = {
             let mut vocab: Vec<_> = tokenizer
                 .get_added_tokens_decoder()
@@ -152,7 +283,6 @@ impl HuggingFaceTokenizer {
         };
         // HF materializes the merged vocabulary to count it, so cache the result.
         let vocab_size = tokenizer.get_vocab_size(true);
-        let leading_space_marker = leading_space_marker(&tokenizer);
         // Clone rather than rebuild with `add_tokens`, which would reassign IDs.
         let mut non_special_added_vocabulary = tokenizer.get_added_vocabulary().clone();
         non_special_added_vocabulary.set_encode_special_tokens(true);
@@ -168,7 +298,10 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    fn from_fastokens_backend(tokenizer: FastokensTokenizer) -> Self {
+    fn from_fastokens_backend(
+        tokenizer: FastokensTokenizer,
+        leading_space_marker: Option<char>,
+    ) -> Self {
         let added_vocab = {
             let mut vocab: Vec<_> = tokenizer
                 .added_tokens()
@@ -209,9 +342,7 @@ impl HuggingFaceTokenizer {
             special_token_ids,
             added_vocab,
             vocab_size,
-            // fastokens rejects Metaspace pre-tokenizers, so those tokenizers load
-            // through the HF backend.
-            leading_space_marker: None,
+            leading_space_marker,
         }
     }
 
@@ -219,26 +350,28 @@ impl HuggingFaceTokenizer {
     pub fn new_fastokens(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with fastokens");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        let leading_space_marker = leading_space_marker(&tokenizer_json);
         let mut t = FastokensTokenizer::from_json(tokenizer_json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // fastokens applies `tokenizer.json`'s truncation and padding on encode, but
         // transformers resets both on every call, so the Python frontend never sees them.
         t.set_truncation(None);
         t.set_padding(None);
-        Ok(Self::from_fastokens_backend(t))
+        Ok(Self::from_fastokens_backend(t, leading_space_marker))
     }
 
     /// Load from `tokenizer.json` with Hugging Face `tokenizers`.
     pub fn new_hf(path: &Path) -> Result<Self> {
         info!(path = %path.display(), "loading tokenizer with huggingface tokenizers");
         let tokenizer_json = load_tokenizer_json_with_extra_tokens(path)?;
+        let leading_space_marker = leading_space_marker(&tokenizer_json);
         let mut t = serde_json::from_value::<HfTokenizer>(tokenizer_json)
             .map_err(|error| backend!("failed to load tokenizer: {}", error.as_report()))?;
         // Like `new_fastokens`: the Python frontend never applies `tokenizer.json`'s
         // truncation and padding.
         t.with_truncation(None).expect("clearing truncation cannot fail");
         t.with_padding(None);
-        Ok(Self::from_hf_backend(t))
+        Ok(Self::from_hf_backend(t, leading_space_marker))
     }
 
     /// Load from `tokenizer.json` via fastokens or HuggingFace tokenizers.
@@ -928,7 +1061,7 @@ mod tests {
 
     #[test]
     fn decode_stream_anchors_undefined_ids_zero_width() {
-        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
+        let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe(), None);
         assert!(matches!(
             wrapper.backend,
             super::Backend::FastokensByteLevel(_)
@@ -961,5 +1094,97 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Older Llama-style `tokenizer.json` files (Phi-3, Zephyr, Llama-2) keep
+    /// SentencePiece's `▁` in a `Prepend` normalizer and have no pre-tokenizer.
+    /// A logprob token string keeps the space that decoding the piece alone
+    /// strips only when the decoder actually strips it, on both backends.
+    #[test]
+    fn prepend_marker_needs_a_decoder_that_strips_it() {
+        let replace = json!({"type": "Replace", "pattern": {"String": "▁"}, "content": " "});
+        let strip = json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
+        let sequence = |decoders: &[&Value]| json!({"type": "Sequence", "decoders": decoders});
+        let cases = [
+            // The layout of these files: restore the stripped space.
+            (
+                "llama_layout",
+                sequence(&[
+                    &replace,
+                    &json!({"type": "ByteFallback"}),
+                    &json!({"type": "Fuse"}),
+                    &strip,
+                ]),
+                [" ", " a", "a", ""],
+            ),
+            (
+                "replace_then_strip",
+                sequence(&[&replace, &strip]),
+                [" ", " a", "a", ""],
+            ),
+            // No decoder: the marker stays literal, so no space was dropped.
+            ("no_decoder", Value::Null, ["▁", "▁a", "a", ""]),
+            // Strip runs before Replace makes the space, so decoding keeps it
+            // and restoring must not double it.
+            (
+                "strip_then_replace",
+                sequence(&[&strip, &replace]),
+                [" ", " a", "a", ""],
+            ),
+            // A step between Replace and Strip rewrites the space, so decoding
+            // keeps the text.
+            (
+                "replace_rewrite_strip",
+                sequence(&[
+                    &replace,
+                    &json!({"type": "Replace", "pattern": {"String": " "}, "content": "_"}),
+                    &strip,
+                ]),
+                ["_", "_a", "a", ""],
+            ),
+        ];
+
+        let dir = tempdir().expect("create temp dir");
+        for (name, decoder, expected) in cases {
+            let value = json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": {
+                    "type": "Sequence",
+                    "normalizers": [
+                        {"type": "Prepend", "prepend": "▁"},
+                        {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+                    ]
+                },
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": decoder,
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": "<unk>",
+                    "continuing_subword_prefix": null,
+                    "end_of_word_suffix": null,
+                    "fuse_unk": true,
+                    "byte_fallback": true,
+                    "ignore_merges": false,
+                    "vocab": {"<unk>": 0, "▁": 1, "a": 2, "▁a": 3},
+                    "merges": [["▁", "a"]]
+                }
+            });
+            let path = write_tokenizer_json(dir.path(), &format!("{name}.json"), &value);
+            let fastokens =
+                HuggingFaceTokenizer::new_fastokens(&path).expect("load fastokens wrapper");
+            let hf = HuggingFaceTokenizer::new_hf(&path).expect("load hf wrapper");
+            for (backend, wrapper) in [("fastokens", fastokens), ("hf", hf)] {
+                // Id 4 is outside the vocabulary (a model's vocabulary can be
+                // larger than its tokenizer's), so it has no piece to restore
+                // from.
+                let tokens = [1, 3, 2, 4].map(|id| wrapper.decode_token(id).expect("decode token"));
+                assert_eq!(tokens, expected, "{name}, {backend}");
+            }
+        }
     }
 }
