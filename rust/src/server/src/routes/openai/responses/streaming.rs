@@ -460,10 +460,12 @@ impl OutputItemStreamer {
             name: name.to_string(),
             input: CustomToolInputDecoder::new(),
         });
+        let ToolIdentity { namespace, name } = self.tool_names.decode(name);
         let item = ResponseOutputItem::CustomToolCall {
             id: item_id,
             call_id: id.to_string(),
             name: name.to_string(),
+            namespace: namespace.map(str::to_string),
             input: String::new(),
         };
         ResponseStreamEvent::OutputItemAdded { output_index, item }
@@ -666,10 +668,12 @@ impl OutputItemStreamer {
                         input: input.clone(),
                     }])
                     .collect();
+                let ToolIdentity { namespace, name } = self.tool_names.decode(&name);
                 let item = ResponseOutputItem::CustomToolCall {
                     id: item_id,
                     call_id,
-                    name,
+                    name: name.to_string(),
+                    namespace: namespace.map(str::to_string),
                     input,
                 };
                 (events, item)

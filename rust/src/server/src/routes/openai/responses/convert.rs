@@ -522,9 +522,18 @@ fn convert_input(
                 }));
             }
             ResponseInputItem::CustomToolCall(call) => {
+                let name = match &call.namespace {
+                    Some(namespace) => ToolIdentity {
+                        namespace: Some(namespace),
+                        name: &call.name,
+                    }
+                    .flat_name()
+                    .into_owned(),
+                    None => call.name,
+                };
                 assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
                     id: call.call_id,
-                    name: call.name,
+                    name,
                     arguments: encode_custom_tool_input(&call.input),
                 }));
             }
@@ -1055,6 +1064,63 @@ mod tests {
             matches!(
                 content.as_slice(),
                 [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact"
+            ),
+            "{content:?}"
+        );
+    }
+
+    /// Like Python, a custom tool inside a namespace is shown as its function
+    /// under the flat name, and a call of it in history replays under that
+    /// name.
+    #[test]
+    fn namespaced_custom_tools_reach_the_model_by_their_flat_names() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"role": "user", "content": "Count the contacts."},
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_1",
+                    "name": "raw_query",
+                    "namespace": "crm",
+                    "input": "SELECT count(*)"
+                },
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "3"}
+            ],
+            "tools": [{
+                "type": "namespace",
+                "name": "crm",
+                "description": "CRM tools.",
+                "tools": [{"type": "custom", "name": "raw_query"}]
+            }],
+            "tool_choice": {"type": "custom", "name": "raw_query"}
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["crm__raw_query"]);
+        assert_eq!(
+            tool_context.tool_choice,
+            ChatToolChoice::Function {
+                name: "crm__raw_query".to_string(),
+            }
+        );
+        let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
+            panic!("assistant turn: {:?}", prepared.chat_request.messages);
+        };
+        assert!(
+            matches!(
+                content.as_slice(),
+                [AssistantContentBlock::ToolCall(call)]
+                    if call.name == "crm__raw_query"
+                        && call.arguments == r#"{"input": "SELECT count(*)"}"#
             ),
             "{content:?}"
         );

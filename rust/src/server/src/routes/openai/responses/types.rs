@@ -323,12 +323,22 @@ pub struct NamespaceTool {
     pub tools: Vec<NamespacedTool>,
 }
 
-/// One tool inside a [`NamespaceTool`]. Custom tools are rejected during
-/// deserialization.
+/// One tool inside a [`NamespaceTool`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NamespacedTool {
     Function(Function),
+    Custom(CustomTool),
+}
+
+impl NamespacedTool {
+    /// The tool's name within its namespace.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Function(function) => &function.name,
+            Self::Custom(tool) => &tool.name,
+        }
+    }
 }
 
 /// Responses API `tool_choice` field.
@@ -659,6 +669,9 @@ pub struct ResponseInputFunctionCall {
 pub struct ResponseInputCustomToolCall {
     pub call_id: String,
     pub name: String,
+    /// Namespace of a custom tool from a `namespace` tool.
+    #[serde(default)]
+    pub namespace: Option<String>,
     pub input: String,
     #[serde(default)]
     pub id: Option<String>,
@@ -812,7 +825,11 @@ pub enum ResponseOutputItem {
     CustomToolCall {
         id: String,
         call_id: String,
+        /// The custom tool name, without its namespace.
         name: String,
+        /// Namespace of a custom tool from a `namespace` tool.
+        #[serde(default)]
+        namespace: Option<String>,
         input: String,
     },
     Reasoning {

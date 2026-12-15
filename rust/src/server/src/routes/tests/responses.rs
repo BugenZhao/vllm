@@ -1810,10 +1810,12 @@ async fn responses_custom_tool_with_a_grammar_describes_it_to_the_model() {
 
 /// The model calls a custom tool through its function, with the input as a
 /// JSON string argument split across outputs.
-fn custom_tool_call_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+fn custom_tool_call_output_specs(
+    called_name: &str,
+) -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
     vec![
         (
-            bytes_to_token_ids(b"<tool_call>\n{\"name\":\"apply_patch\", "),
+            bytes_to_token_ids(format!("<tool_call>\n{{\"name\":\"{called_name}\", ").as_bytes()),
             None,
         ),
         (
@@ -1831,16 +1833,30 @@ fn custom_tool_call_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReas
 #[serial]
 async fn responses_custom_tool_call_is_reported_with_its_input() {
     let expected_input = "*** Begin Patch\n\"x\"\n*** End Patch";
-    for stream in [false, true] {
+    let namespace_tool = json!({
+        "type": "namespace",
+        "name": "files",
+        "description": "File tools.",
+        "tools": [apply_patch_custom_tool()]
+    });
+    // A namespaced custom tool is called by its flat name and reported with
+    // its name and namespace, as Python reports it.
+    let cases = [
+        (apply_patch_custom_tool(), "apply_patch", None),
+        (namespace_tool, "files__apply_patch", Some("files")),
+    ];
+    for ((tool, called_name, namespace), stream) in
+        cases.iter().flat_map(|case| [false, true].map(|stream| (case.clone(), stream)))
+    {
         let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
             Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
-            custom_tool_call_output_specs(),
+            custom_tool_call_output_specs(called_name),
         )
         .await;
         let request = json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "input": "Fix the typo.",
-            "tools": [apply_patch_custom_tool()],
+            "tools": [tool],
             "stream": stream,
         });
         let response = responses_call(&app, request).await;
@@ -1875,6 +1891,8 @@ async fn responses_custom_tool_call_is_reported_with_its_input() {
             };
             let added = &event("response.output_item.added")["item"];
             assert_eq!(added["type"], "custom_tool_call", "{text}");
+            assert_eq!(added["name"], "apply_patch", "{text}");
+            assert_eq!(added["namespace"], json!(namespace), "{text}");
             assert_eq!(added["input"], "", "{text}");
             let deltas: String = payloads
                 .iter()
@@ -1901,17 +1919,17 @@ async fn responses_custom_tool_call_is_reported_with_its_input() {
         );
         call["id"] = json!("<id>");
         call["call_id"] = json!("<call_id>");
-        assert_eq!(
-            call,
-            json!({
-                "type": "custom_tool_call",
-                "id": "<id>",
-                "call_id": "<call_id>",
-                "name": "apply_patch",
-                "input": expected_input
-            }),
-            "{json}"
-        );
+        let mut expected = json!({
+            "type": "custom_tool_call",
+            "id": "<id>",
+            "call_id": "<call_id>",
+            "name": "apply_patch",
+            "input": expected_input
+        });
+        if let Some(namespace) = namespace {
+            expected["namespace"] = json!(namespace);
+        }
+        assert_eq!(call, expected, "{json}");
         assert_eq!(json["output"].as_array().map(Vec::len), Some(1), "{json}");
     }
 }
