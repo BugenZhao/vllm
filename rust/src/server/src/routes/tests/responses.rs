@@ -221,6 +221,39 @@ async fn responses_log_outputs_keeps_deltas_before_a_stream_error() {
     .assert_eq(&logs);
 }
 
+/// A custom tool call's streamed input is logged like function arguments,
+/// including the input released when the stream fails mid-call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_logs_custom_tool_input_deltas() {
+    let mut failing = custom_tool_call_output_specs("apply_patch");
+    failing.truncate(2);
+    failing.push((vec![UNKNOWN_DECODE_TOKEN_ID], None));
+    let mut logs = Vec::new();
+    for specs in [custom_tool_call_output_specs("apply_patch"), failing] {
+        let output = output_logs_for_request(
+            log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+            specs,
+            "/v1/responses",
+            json!({"input": "Fix the typo.", "stream": true, "tools": [apply_patch_custom_tool()]}),
+        )
+        .await;
+        logs.push(
+            output
+                .lines()
+                .filter(|line| line.starts_with("INFO") && line.contains("stream=\"delta\""))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    expect_test::expect![[r#"
+        INFO message=generated response stream="delta" output="[tool_calls: *** Begin Patch\n\"x]"
+        INFO message=generated response stream="delta" output="[tool_calls: \"\n*** End Patch]" finish_reason="stop"
+        ---
+        INFO message=generated response stream="delta" output="[tool_calls: *** Begin Patch\n\"x]"
+        INFO message=generated response stream="delta" output="[tool_calls: {\"input\":\"*** Begin Patch\\n\\\"x]""#]].assert_eq(&logs.join("\n---\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_empty_model_uses_served_model() {
@@ -1624,6 +1657,313 @@ async fn responses_additional_tools_item_declares_tools() {
         assert_eq!(call["namespace"], "mcp__computer_use", "{json}");
         assert_eq!(json["tool_choice"], "auto", "{json}");
         assert_eq!(json["tools"], json!([computer_use_namespace_tool()]));
+    }
+}
+
+fn apply_patch_custom_tool() -> serde_json::Value {
+    json!({
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Edit files.",
+        "format": {"type": "text"}
+    })
+}
+
+/// A custom tool, a call of it, and its output reach the model as the
+/// function with one string argument that Python shows it as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_custom_tool_renders_as_its_function() {
+    let patch = "*** Begin Patch\n\"x\"\n*** End Patch";
+    let history = |call: serde_json::Value, output_type: &str| {
+        json!([
+            {"role": "user", "content": "Fix the typo."},
+            call,
+            {"type": output_type, "call_id": "call_1", "output": "Done."},
+            {"role": "user", "content": "Again."}
+        ])
+    };
+    let custom_request = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "input": history(
+            json!({
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "apply_patch",
+                "input": patch
+            }),
+            "custom_tool_call_output",
+        ),
+        "tools": [apply_patch_custom_tool()],
+        "tool_choice": {"type": "custom", "name": "apply_patch"}
+    });
+    let function_request = json!({
+        "model": "Qwen/Qwen1.5-0.5B-Chat",
+        "input": history(
+            json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "apply_patch",
+                "arguments": format!("{{\"input\": {}}}", json!(patch))
+            }),
+            "function_call_output",
+        ),
+        "tools": [{
+            "type": "function",
+            "name": "apply_patch",
+            "description": "Edit files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "The text payload for this tool."
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            }
+        }],
+        "tool_choice": {"type": "function", "name": "apply_patch"}
+    });
+
+    let mut engine_inputs = Vec::new();
+    let mut responses = Vec::new();
+    for request in [custom_request, function_request] {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+            Arc::new(fake_chat_tokenizer()),
+            Default::default(),
+            vllm_chat::KimiK3Variant::K3,
+        ));
+        let (app, engine_task) = test_app_with_backend_and_engine_request_check(
+            Arc::new(FakeChatBackend {
+                chat_renderer: Some(renderer),
+                ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+            }),
+            {
+                let seen = Arc::clone(&seen);
+                move |request| {
+                    let prompt = decode_prompt_token_ids(request).expect("prompt token IDs");
+                    let structured_outputs = request
+                        .sampling_params
+                        .as_ref()
+                        .and_then(|params| params.structured_outputs.clone())
+                        .expect("named tool choice constrains the output");
+                    *seen.lock().unwrap() = Some((prompt, format!("{structured_outputs:?}")));
+                }
+            },
+        )
+        .await;
+        let response = responses_call(&app, request).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        assert_eq!(status, StatusCode::OK, "{json}");
+        engine_task.await.expect("mock engine task");
+        responses.push(json);
+        engine_inputs.push(seen.lock().unwrap().take().expect("engine request"));
+    }
+
+    assert_eq!(engine_inputs[0], engine_inputs[1]);
+    let prompt = fake_chat_tokenizer().decode(&engine_inputs[0].0, false).unwrap();
+    for text in ["The text payload for this tool.", "End Patch", "Done."] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+    let json = &responses[0];
+    assert_eq!(json["tools"], json!([apply_patch_custom_tool()]), "{json}");
+    assert_eq!(
+        json["tool_choice"],
+        json!({"type": "custom", "name": "apply_patch"}),
+        "{json}"
+    );
+    assert_eq!(
+        responses[1]["tool_choice"],
+        json!({"type": "function", "name": "apply_patch"})
+    );
+}
+
+/// Like Python, a grammar-format custom tool is accepted and its grammar is
+/// described to the model in the function's description.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_custom_tool_with_a_grammar_describes_it_to_the_model() {
+    let tool = json!({
+        "type": "custom",
+        "name": "sql",
+        "description": "Query the database.",
+        "format": {"type": "grammar", "syntax": "lark", "definition": "start: \"SELECT\""}
+    });
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+        vllm_chat::KimiK3Variant::K3,
+    ));
+    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend {
+            chat_renderer: Some(renderer),
+            ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+        }),
+        {
+            let seen = Arc::clone(&seen);
+            move |request| {
+                *seen.lock().unwrap() =
+                    Some(decode_prompt_token_ids(request).expect("prompt token IDs"));
+            }
+        },
+    )
+    .await;
+    let response = responses_call(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "Count the users.",
+            "tools": [tool.clone()]
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+
+    assert_eq!(json["tools"], json!([tool]), "{json}");
+    let prompt = seen.lock().unwrap().take().expect("engine request");
+    let prompt = fake_chat_tokenizer().decode(&prompt, false).unwrap();
+    for text in [
+        "Query the database.",
+        "must match this lark grammar",
+        "start: \\\"SELECT\\\"",
+    ] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
+}
+
+/// The model calls a custom tool through its function, with the input as a
+/// JSON string argument split across outputs.
+fn custom_tool_call_output_specs(
+    called_name: &str,
+) -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+    vec![
+        (
+            bytes_to_token_ids(format!("<tool_call>\n{{\"name\":\"{called_name}\", ").as_bytes()),
+            None,
+        ),
+        (
+            bytes_to_token_ids(b"\"arguments\":{\"input\":\"*** Begin Patch\\n\\\"x"),
+            None,
+        ),
+        (
+            bytes_to_token_ids(b"\\\"\\n*** End Patch\"}}\n</tool_call>"),
+            Some(EngineCoreFinishReason::Stop),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_custom_tool_call_is_reported_with_its_input() {
+    let expected_input = "*** Begin Patch\n\"x\"\n*** End Patch";
+    let namespace_tool = json!({
+        "type": "namespace",
+        "name": "files",
+        "description": "File tools.",
+        "tools": [apply_patch_custom_tool()]
+    });
+    // A namespaced custom tool is called by its flat name and reported with
+    // its name and namespace, as Python reports it.
+    let cases = [
+        (apply_patch_custom_tool(), "apply_patch", None),
+        (namespace_tool, "files__apply_patch", Some("files")),
+    ];
+    for ((tool, called_name, namespace), stream) in
+        cases.iter().flat_map(|case| [false, true].map(|stream| (case.clone(), stream)))
+    {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            custom_tool_call_output_specs(called_name),
+        )
+        .await;
+        let request = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "Fix the typo.",
+            "tools": [tool],
+            "stream": stream,
+        });
+        let response = responses_call(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+
+        let json = if stream {
+            let payloads = sse_json_payloads(&text);
+            let mut types: Vec<&str> =
+                payloads.iter().map(|payload| payload["type"].as_str().unwrap()).collect();
+            types.dedup();
+            assert_eq!(
+                types,
+                [
+                    "response.created",
+                    "response.in_progress",
+                    "response.output_item.added",
+                    "response.custom_tool_call_input.delta",
+                    "response.custom_tool_call_input.done",
+                    "response.output_item.done",
+                    "response.completed"
+                ],
+                "{text}"
+            );
+            let event = |event_type: &str| {
+                payloads
+                    .iter()
+                    .find(|payload| payload["type"] == event_type)
+                    .unwrap_or_else(|| panic!("{event_type} event: {text}"))
+            };
+            let added = &event("response.output_item.added")["item"];
+            assert_eq!(added["type"], "custom_tool_call", "{text}");
+            assert_eq!(added["name"], "apply_patch", "{text}");
+            assert_eq!(added["namespace"], json!(namespace), "{text}");
+            assert_eq!(added["input"], "", "{text}");
+            let deltas: String = payloads
+                .iter()
+                .filter(|payload| payload["type"] == "response.custom_tool_call_input.delta")
+                .map(|payload| payload["delta"].as_str().unwrap())
+                .collect();
+            assert_eq!(deltas, expected_input, "{text}");
+            let done = event("response.custom_tool_call_input.done");
+            assert_eq!(done["input"], expected_input, "{text}");
+            assert_eq!(done["item_id"], added["id"], "{text}");
+            payloads.last().expect("terminal event")["response"].clone()
+        } else {
+            serde_json::from_str(&text).expect("decode json")
+        };
+
+        let mut call = json["output"][0].clone();
+        assert!(
+            call["id"].as_str().expect("item id").starts_with("ctc_"),
+            "{json}"
+        );
+        assert!(
+            call["call_id"].as_str().expect("call id").starts_with("call_"),
+            "{json}"
+        );
+        call["id"] = json!("<id>");
+        call["call_id"] = json!("<call_id>");
+        let mut expected = json!({
+            "type": "custom_tool_call",
+            "id": "<id>",
+            "call_id": "<call_id>",
+            "name": "apply_patch",
+            "input": expected_input
+        });
+        if let Some(namespace) = namespace {
+            expected["namespace"] = json!(namespace);
+        }
+        assert_eq!(call, expected, "{json}");
+        assert_eq!(json["output"].as_array().map(Vec::len), Some(1), "{json}");
     }
 }
 

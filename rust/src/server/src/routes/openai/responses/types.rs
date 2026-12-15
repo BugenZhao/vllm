@@ -211,6 +211,9 @@ pub enum ResponsesTool {
     /// A tool search the client runs. The model sees it as a `tool_search`
     /// function; see `tools.rs`.
     ToolSearch(ToolSearchTool),
+    /// A tool called with free-form text. The model sees it as a function
+    /// with one string argument; see `tools.rs`.
+    Custom(CustomTool),
     // Hosted tools. This frontend has no tool server to run them, so like
     // Python without `--tool-server` they are only echoed and the model never
     // sees them.
@@ -260,6 +263,55 @@ pub enum ToolSearchExecution {
 #[serde(transparent)]
 pub struct HostedTool(pub serde_json::Map<String, Value>);
 
+/// Responses API `custom` tool.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub format: Option<CustomToolFormat>,
+    #[serde(default)]
+    pub defer_loading: Option<bool>,
+}
+
+/// The input format of a [`CustomTool`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CustomToolFormat {
+    /// Unconstrained text.
+    Text,
+    /// Text that should match a grammar. Like Python, the grammar is only
+    /// described to the model; the output is not constrained by it.
+    Grammar(CustomToolGrammar),
+}
+
+/// The grammar of a [`CustomToolFormat::Grammar`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomToolGrammar {
+    pub syntax: CustomToolGrammarSyntax,
+    pub definition: String,
+}
+
+/// The syntax of a [`CustomToolGrammar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomToolGrammarSyntax {
+    Lark,
+    Regex,
+}
+
+impl CustomToolGrammarSyntax {
+    /// The wire name, as the model is told it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lark => "lark",
+            Self::Regex => "regex",
+        }
+    }
+}
+
 /// Responses API `namespace` tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceTool {
@@ -271,12 +323,22 @@ pub struct NamespaceTool {
     pub tools: Vec<NamespacedTool>,
 }
 
-/// One tool inside a [`NamespaceTool`]. Custom tools are rejected during
-/// deserialization, as they are at the top level.
+/// One tool inside a [`NamespaceTool`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NamespacedTool {
     Function(Function),
+    Custom(CustomTool),
+}
+
+impl NamespacedTool {
+    /// The tool's name within its namespace.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Function(function) => &function.name,
+            Self::Custom(tool) => &tool.name,
+        }
+    }
 }
 
 /// Responses API `tool_choice` field.
@@ -304,7 +366,7 @@ impl<'de> Deserialize<'de> for ResponseToolChoice {
             ToolChoiceValue::deserialize(value).map(Self::Value)
         } else if matches!(
             value.get("type").and_then(Value::as_str),
-            Some("function" | "allowed_tools")
+            Some("function" | "custom" | "allowed_tools")
         ) {
             ResponseToolChoiceObject::deserialize(value).map(Self::Object)
         } else {
@@ -319,6 +381,8 @@ impl<'de> Deserialize<'de> for ResponseToolChoice {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseToolChoiceObject {
     Function(FunctionChoice),
+    /// Names a `custom` tool; resolved like a function choice.
+    Custom(FunctionChoice),
     AllowedTools {
         mode: AllowedToolsMode,
         tools: Vec<ToolReference>,
@@ -466,9 +530,9 @@ pub struct ResponsesRequest {
 /// One typed input/output item of [`ResponsesInput::Items`].
 ///
 /// Variants cover the supported Responses API history surface: messages,
-/// function calls, function call outputs, tool search calls and outputs, and
+/// function, custom and tool search calls and their outputs, and
 /// reasoning items, plus the `additional_tools` items that declare tools.
-/// Other item types (`custom_tool_call`, `mcp_call`, ...) fail
+/// Other item types (`mcp_call`, ...) fail
 /// deserialization; `item_reference` is kept to report that it requires the
 /// response store.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -481,6 +545,9 @@ pub enum ResponseInputItem {
     FunctionCallOutput(ResponseInputFunctionCallOutput),
     ToolSearchCall(ResponseInputToolSearchCall),
     ToolSearchOutput(ResponseInputToolSearchOutput),
+    CustomToolCall(ResponseInputCustomToolCall),
+    /// Shaped like a `function_call_output` item.
+    CustomToolCallOutput(ResponseInputFunctionCallOutput),
     Reasoning(ResponseInputReasoning),
     /// Tools declared in the input instead of in `tools`, as Codex does.
     /// They are moved into the request tools before the input is converted;
@@ -593,6 +660,21 @@ pub struct ResponseInputFunctionCall {
     pub id: Option<String>,
     #[serde(default)]
     pub status: Option<ResponseItemStatus>,
+}
+
+/// One `custom_tool_call` input item (assistant custom tool invocation in
+/// history).
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResponseInputCustomToolCall {
+    pub call_id: String,
+    pub name: String,
+    /// Namespace of a custom tool from a `namespace` tool.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub input: String,
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 /// One `function_call_output` input item (tool result in history).
@@ -738,6 +820,18 @@ pub enum ResponseOutputItem {
         #[serde(default)]
         status: Option<ResponseItemStatus>,
     },
+    /// A call of a `custom` tool, carrying its free-form text input. Like
+    /// Python's, it has no status.
+    CustomToolCall {
+        id: String,
+        call_id: String,
+        /// The custom tool name, without its namespace.
+        name: String,
+        /// Namespace of a custom tool from a `namespace` tool.
+        #[serde(default)]
+        namespace: Option<String>,
+        input: String,
+    },
     Reasoning {
         id: String,
         summary: Vec<TextPart>,
@@ -767,6 +861,7 @@ impl ResponseOutputItem {
             Self::FunctionCall { status, .. } | Self::Reasoning { status, .. } => {
                 *status = Some(ResponseItemStatus::Incomplete)
             }
+            Self::CustomToolCall { .. } => {}
         }
     }
 }
@@ -937,7 +1032,7 @@ mod tests {
             "mode": "auto",
             "tools": [{"type": "custom", "name": "grep"}]
         }));
-        let custom = error(json!({"type": "custom", "name": "grep"}));
+        let custom = error(json!({"type": "custom"}));
         let function = error(json!({"type": "function"}));
         let value = error(json!("sometimes"));
 
@@ -945,7 +1040,7 @@ mod tests {
             r#"unknown variant `custom`, expected one of `apply_patch`, `code_interpreter`, `computer`, `computer_use`, `computer_use_preview`, `file_search`, `image_generation`, `local_shell`, `mcp`, `programmatic_tool_calling`, `shell`, `web_search`, `web_search_2025_08_26`, `web_search_preview`, `web_search_preview_2025_03_11`"#
         ]];
         unknown_hosted.assert_eq(&allowed_custom);
-        unknown_hosted.assert_eq(&custom);
+        expect!["missing field `name`"].assert_eq(&custom);
         expect!["missing field `name`"].assert_eq(&function);
         expect!["unknown variant `sometimes`, expected one of `auto`, `required`, `none`"]
             .assert_eq(&value);
@@ -1002,12 +1097,12 @@ mod tests {
         let error = serde_json::from_value::<ResponsesRequest>(json!({
             "input": [
                 {"role": "user", "content": "hi"},
-                {"type": "custom_tool_call", "call_id": "call_1", "name": "f", "input": ""},
+                {"type": "mcp_call", "id": "mcp_1", "name": "f", "arguments": "{}"},
             ],
         }))
         .unwrap_err();
 
-        assert!(error.to_string().contains("unknown variant `custom_tool_call`"));
+        assert!(error.to_string().contains("unknown variant `mcp_call`"));
     }
 
     #[test]
@@ -1015,8 +1110,8 @@ mod tests {
         for (tools, expected) in [
             (json!("oops"), "expected a sequence"),
             (
-                json!([{"type": "custom", "name": "exec"}]),
-                "unknown variant `custom`",
+                json!([{"type": "tool_search"}]),
+                "missing field `execution`",
             ),
         ] {
             let error = serde_json::from_value::<ResponsesRequest>(json!({

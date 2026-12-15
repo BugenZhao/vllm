@@ -7,9 +7,9 @@
 //! Message lowering mirrors the Python frontend's `construct_input_messages`
 //! and `_construct_message_from_response_item` in
 //! `vllm/entrypoints/openai/responses/utils.py`: reasoning, message, and
-//! function-call (or tool-search-call) items belonging to one assistant turn
-//! are merged into a single assistant chat message, and function-call (or
-//! tool-search) output items become tool-response messages.
+//! function, custom and tool search calls belonging to one assistant turn
+//! are merged into a single assistant chat message. Their outputs become
+//! tool-response messages.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -25,7 +25,10 @@ use vllm_chat::{
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
-use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
+use super::tools::{
+    ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, encode_custom_tool_input,
+    hoist_additional_tools,
+};
 use super::types::{
     InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
     ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
@@ -165,6 +168,12 @@ pub(crate) fn prepare_responses_request(
         Some(choice @ ResponseToolChoice::Hosted(_)) => Some(choice.clone()),
         _ => None,
     };
+    let custom_choice = matches!(
+        tool_choice,
+        Some(ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Custom(_)
+        ))
+    );
     let requested_tool_choice = normalize_tool_choice(
         tool_choice,
         tools.iter().chain(&loaded_tools),
@@ -179,7 +188,8 @@ pub(crate) fn prepare_responses_request(
     )
     .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
-    let tool_choice_echo = hosted_choice.unwrap_or_else(|| echo_tool_choice(&tool_context));
+    let tool_choice_echo =
+        hosted_choice.unwrap_or_else(|| echo_tool_choice(&tool_context, custom_choice));
 
     let reasoning_effort = reasoning.as_ref().and_then(|reasoning| reasoning.effort);
 
@@ -364,7 +374,10 @@ fn normalize_tool_choice<'a>(
             mode: AllowedToolsMode::Auto,
             names: Vec::new(),
         },
-        ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
+        ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Function(FunctionChoice { name })
+            | ResponseToolChoiceObject::Custom(FunctionChoice { name }),
+        ) => {
             if tools_empty {
                 bail_invalid_request!(
                     param = "tool_choice",
@@ -396,16 +409,20 @@ fn normalize_tool_choice<'a>(
 }
 
 /// Echoed tool choice in the response, after resolution: without tools the
-/// resolved choice is always `none` (Python parity).
-fn echo_tool_choice(tool_context: &ResolvedToolContext) -> ResponseToolChoice {
+/// resolved choice is always `none` (Python parity). A named choice keeps the
+/// requested type: `custom` when `custom_choice`.
+fn echo_tool_choice(tool_context: &ResolvedToolContext, custom_choice: bool) -> ResponseToolChoice {
     match &tool_context.tool_choice {
         ChatToolChoice::None => ResponseToolChoice::Value(ToolChoiceValue::None),
         ChatToolChoice::Auto => ResponseToolChoice::Value(ToolChoiceValue::Auto),
         ChatToolChoice::Required => ResponseToolChoice::Value(ToolChoiceValue::Required),
         ChatToolChoice::Function { name } => {
-            ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice {
-                name: name.clone(),
-            }))
+            let choice = FunctionChoice { name: name.clone() };
+            ResponseToolChoice::Object(if custom_choice {
+                ResponseToolChoiceObject::Custom(choice)
+            } else {
+                ResponseToolChoiceObject::Function(choice)
+            })
         }
         ChatToolChoice::AllowedTools { mode, names } => {
             ResponseToolChoice::Object(ResponseToolChoiceObject::AllowedTools {
@@ -504,7 +521,24 @@ fn convert_input(
                     arguments: call.arguments,
                 }));
             }
-            ResponseInputItem::FunctionCallOutput(output) => {
+            ResponseInputItem::CustomToolCall(call) => {
+                let name = match &call.namespace {
+                    Some(namespace) => ToolIdentity {
+                        namespace: Some(namespace),
+                        name: &call.name,
+                    }
+                    .flat_name()
+                    .into_owned(),
+                    None => call.name,
+                };
+                assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: call.call_id,
+                    name,
+                    arguments: encode_custom_tool_input(&call.input),
+                }));
+            }
+            ResponseInputItem::FunctionCallOutput(output)
+            | ResponseInputItem::CustomToolCallOutput(output) => {
                 assistant.flush(&mut messages);
                 messages.push(ChatMessage::tool_response(
                     output.output.into_text_content()?,
@@ -526,7 +560,7 @@ fn convert_input(
                 assistant.flush(&mut messages);
                 // The result shows the model a reference to each loaded tool;
                 // the renderer decides how to write them.
-                let tools = tool_names.load(&output.tools, declared)?;
+                let (tools, kept) = tool_names.load(&output.tools, declared)?;
                 let references = tools
                     .iter()
                     .map(|tool| ChatContentPart::tool_reference(&tool.name))
@@ -536,7 +570,7 @@ fn convert_input(
                     tool_call_id: tool_search_call_ids.output(output.call_id, output.id),
                     tools: Some(tools),
                 });
-                loaded_tools.extend(output.tools);
+                loaded_tools.extend(kept);
             }
             ResponseInputItem::Reasoning(reasoning) => {
                 if reasoning.encrypted_content.is_some() {
@@ -1030,6 +1064,63 @@ mod tests {
             matches!(
                 content.as_slice(),
                 [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact"
+            ),
+            "{content:?}"
+        );
+    }
+
+    /// Like Python, a custom tool inside a namespace is shown as its function
+    /// under the flat name, and a call of it in history replays under that
+    /// name.
+    #[test]
+    fn namespaced_custom_tools_reach_the_model_by_their_flat_names() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"role": "user", "content": "Count the contacts."},
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_1",
+                    "name": "raw_query",
+                    "namespace": "crm",
+                    "input": "SELECT count(*)"
+                },
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "3"}
+            ],
+            "tools": [{
+                "type": "namespace",
+                "name": "crm",
+                "description": "CRM tools.",
+                "tools": [{"type": "custom", "name": "raw_query"}]
+            }],
+            "tool_choice": {"type": "custom", "name": "raw_query"}
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["crm__raw_query"]);
+        assert_eq!(
+            tool_context.tool_choice,
+            ChatToolChoice::Function {
+                name: "crm__raw_query".to_string(),
+            }
+        );
+        let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
+            panic!("assistant turn: {:?}", prepared.chat_request.messages);
+        };
+        assert!(
+            matches!(
+                content.as_slice(),
+                [AssistantContentBlock::ToolCall(call)]
+                    if call.name == "crm__raw_query"
+                        && call.arguments == r#"{"input": "SELECT count(*)"}"#
             ),
             "{content:?}"
         );
@@ -1581,6 +1672,89 @@ mod tests {
             undeclared: listed [tool_search, github__open_pr], loaded [jira_search (deferred), github__close_pr], echoed [{"type":"tool_search","execution":"client"},{"type":"namespace","name":"github","description":"GitHub","tools":[{"type":"function","name":"open_pr","parameters":{"type":"object"}}]}]
             additional_tools: listed [tool_search, jira_search (deferred)], loaded [], echoed [{"type":"tool_search","execution":"client"},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true}]
             named tool_search: listed [tool_search], loaded [], echoed [{"type":"tool_search","execution":"client"}]"#]].assert_eq(&lines);
+    }
+
+    /// A named choice resolves among the loaded tools that were kept and are
+    /// not declared: a namespace member skipped because a function already
+    /// took its flat name, or named like a declared function, is no
+    /// candidate, as in Python.
+    #[test]
+    fn tool_choice_ignores_skipped_loaded_tools() {
+        let loaded = tool_search_turn(json!([
+            {"type": "function", "name": "files__edit"},
+            {
+                "type": "namespace",
+                "name": "files",
+                "description": "Files",
+                "tools": [{"type": "custom", "name": "edit"}]
+            }
+        ]));
+        let repo = json!({
+            "type": "namespace",
+            "name": "repo",
+            "description": "Repo",
+            "tools": [{"type": "custom", "name": "edit"}]
+        });
+        let choice = json!({"type": "custom", "name": "edit"});
+
+        let error = prepare_json(json!({
+            "input": loaded,
+            "tools": [tool_search_tool()],
+            "tool_choice": choice,
+        }))
+        .expect_err("no tool named edit is loaded");
+        assert!(
+            matches!(
+                error,
+                ApiError::InvalidRequest {
+                    param: Some("tool_choice"),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        // A namespace member named like a declared function is no candidate
+        // either: the declared function keeps the name.
+        let shadowed = tool_search_turn(json!([
+            {"type": "function", "name": "repo__edit"},
+            repo,
+            {
+                "type": "namespace",
+                "name": "files",
+                "description": "Files",
+                "tools": [{"type": "custom", "name": "edit"}]
+            }
+        ]));
+        let error = prepare_json(json!({
+            "input": shadowed,
+            "tools": [tool_search_tool(), {"type": "function", "name": "files__edit"}],
+            "tool_choice": choice,
+        }))
+        .expect_err("the custom edit tools are skipped or shadowed");
+        assert!(
+            matches!(
+                error,
+                ApiError::InvalidRequest {
+                    param: Some("tool_choice"),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        let prepared = prepare_json(json!({
+            "input": loaded,
+            "tools": [tool_search_tool(), repo],
+            "tool_choice": choice,
+        }))
+        .unwrap();
+        assert_eq!(
+            prepared.chat_request.tool_context.tool_choice,
+            ChatToolChoice::Function {
+                name: "repo__edit".to_string(),
+            }
+        );
     }
 
     /// A request shows the model one `tool_search` function, so a second
