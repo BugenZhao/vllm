@@ -241,18 +241,21 @@ impl<'a> ToolRunTracker<'a> {
         self.id_index.clear();
         self.preceding_tool_names.clear();
         self.tool_index = 0;
+        // Real ids first: a synthetic alias such as `lookup:0` must not take
+        // the slot of a call whose real id is `lookup:0`.
         for (zero_based_position, call) in content.tool_calls().enumerate() {
-            let call_position = zero_based_position + 1;
             self.preceding_tool_names.push(call.name.as_str());
-            if !call.name.is_empty() {
-                if !call.id.is_empty() {
-                    self.id_index
-                        .entry(Cow::Borrowed(call.id.as_str()))
-                        .or_insert((call_position, call.name.as_str()));
-                }
+            if !call.name.is_empty() && !call.id.is_empty() {
                 self.id_index
-                    .entry(Cow::Owned(format!("{}:{zero_based_position}", call.name)))
-                    .or_insert((call_position, call.name.as_str()));
+                    .entry(Cow::Borrowed(call.id.as_str()))
+                    .or_insert((zero_based_position + 1, call.name.as_str()));
+            }
+        }
+        for (zero_based_position, &name) in self.preceding_tool_names.iter().enumerate() {
+            if !name.is_empty() {
+                self.id_index
+                    .entry(Cow::Owned(format!("{name}:{zero_based_position}")))
+                    .or_insert((zero_based_position + 1, name));
             }
         }
     }

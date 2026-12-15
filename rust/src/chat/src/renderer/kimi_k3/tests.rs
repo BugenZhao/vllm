@@ -623,6 +623,56 @@ fn empty_call_id_and_duplicate_tool_names_use_aliases_and_positions() {
         .assert_eq(&empty_ids);
 }
 
+/// A real `tool_call_id` wins over a synthetic alias with the same spelling:
+/// the first call's alias `lookup:0` must not take the result of the second
+/// call, whose real id is `lookup:0`.
+#[test]
+fn real_tool_call_ids_win_over_synthetic_aliases() {
+    let (prompt, media_order) = render_history_with_media(vec![
+        ChatMessage::assistant_blocks(vec![
+            tool_call("lookup:1", "lookup", r#"{"q": "a"}"#),
+            tool_call("lookup:0", "lookup", r#"{"q": "b"}"#),
+        ]),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::text("result-b"), image_part("image-b")],
+            "lookup:0",
+        ),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::text("result-a"), image_part("image-a")],
+            "lookup:1",
+        ),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="lookup" index="1"<|sep|><|open|>argument key="q" type="string"<|sep|>a<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool="lookup" index="2"<|sep|><|open|>argument key="q" type="string"<|sep|>b<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="lookup" index="1"<|sep|>result-a<|media_pad|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="lookup" index="2"<|sep|>result-b<|media_pad|><|close|>message<|sep|><|end_of_msg|>"#]].assert_eq(&prompt);
+    expect![[r#"
+        [
+            MediaPartSource {
+                message_index: 2,
+                content_part_index: 1,
+            },
+            MediaPartSource {
+                message_index: 1,
+                content_part_index: 1,
+            },
+        ]
+    "#]]
+    .assert_debug_eq(&media_order);
+}
+
+/// Call-order naming counts every tool result since the assistant turn, across
+/// runs split by another message, as `build_chat_segments()` does.
+#[test]
+fn call_order_fallback_counts_results_across_runs() {
+    let rendered = render_history(vec![
+        weather_and_search_calls(),
+        ChatMessage::tool_response("result-a", "call-a"),
+        ChatMessage::user("interjection"),
+        ChatMessage::tool_response("result-b", "rewritten-b"),
+    ]);
+
+    expect![[r#"<|open|>message role="assistant"<|sep|><|open|>response<|sep|><|close|>response<|sep|><|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|><|close|>call<|sep|><|open|>call tool="search" index="2"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="weather" index="1"<|sep|>result-a<|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>interjection<|close|>message<|sep|><|end_of_msg|><|open|>message role="tool" tool="search" index="2"<|sep|>result-b<|close|>message<|sep|><|end_of_msg|>"#]].assert_eq(&rendered);
+}
+
 /// As in `build_chat_segments()`, the name on the message wins over call order.
 #[test]
 fn explicit_name_takes_precedence_over_preceding_assistant_order() {
