@@ -28,6 +28,7 @@ pub use multimodal::{InputAudioFormat, MultimodalRegistry, mm_request_span, mm_t
 use output::apply_output_grammar;
 pub use output::{
     ChatOutputProcessor, DefaultChatOutputProcessor, DynChatOutputProcessor, ResolvedParsers,
+    SampledLogprobs,
 };
 pub use parser::reasoning::{
     ReasoningDelta, ReasoningError, ReasoningParser, ReasoningParserRegistry,

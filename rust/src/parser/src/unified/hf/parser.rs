@@ -590,6 +590,7 @@ fn push_dropped_reasoning(output: &mut UnifiedParserOutput, dropped: DecodedText
             .map(|attribution| TokenAttribution {
                 token_id: attribution.token_id,
                 span: TokenSpan::ZeroWidth(0),
+                sample: None,
             })
             .collect(),
     });

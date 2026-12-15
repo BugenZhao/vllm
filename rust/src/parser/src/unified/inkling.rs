@@ -700,6 +700,7 @@ mod tests {
             attributions: [TokenAttribution {
                 token_id,
                 span: TokenSpan::Start(0..text.len() as u32),
+                sample: None,
             }]
             .into_iter()
             .collect(),

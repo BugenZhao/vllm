@@ -456,6 +456,7 @@ mod tests {
             decoded.attributions.push(TokenAttribution {
                 token_id,
                 span: TokenSpan::Start(start..decoded.text.len() as u32),
+                sample: None,
             });
         }
         decoded
@@ -547,6 +548,7 @@ mod tests {
         buffer.attributions.push(TokenAttribution {
             token_id: 7,
             span: TokenSpan::ZeroWidth(3),
+            sample: None,
         });
         let mut input = attributed(&buffer);
 
@@ -576,6 +578,7 @@ mod tests {
             attributions: [TokenAttribution {
                 token_id: CLOSE_ID,
                 span: TokenSpan::Continuation(0..9),
+                sample: None,
             }]
             .into_iter()
             .collect(),

@@ -323,12 +323,14 @@ fn harmony_reasoning_tokens_of_a_call_follow_its_last_delta() {
                             span: ZeroWidth(
                                 0,
                             ),
+                            sample: None,
                         },
                         TokenAttribution {
                             token_id: 125,
                             span: ZeroWidth(
                                 0,
                             ),
+                            sample: None,
                         },
                     ],
                 },
@@ -356,6 +358,7 @@ fn harmony_call_token_split_across_chunks_counts_once() {
         TokenAttribution {
             token_id: 900,
             span: TokenSpan::Start(body..body + 2),
+            sample: None,
         },
     );
     let first = full.drain_prefix(body as usize + 1);

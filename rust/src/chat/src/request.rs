@@ -823,6 +823,11 @@ pub struct ChatRequest {
     /// and [`CollectedAssistantMessage::prompt_text`](crate::CollectedAssistantMessage::prompt_text).
     #[serde(default)]
     pub return_prompt_text: bool,
+    /// Whether text and reasoning block deltas carry the sampled logprobs of
+    /// the tokens that produced them. The rows then move from `LogprobsDelta`,
+    /// which keeps the output token IDs. Requires sampled logprobs.
+    #[serde(default)]
+    pub attach_logprobs_to_blocks: bool,
 }
 
 impl ChatRequest {
@@ -845,6 +850,7 @@ impl ChatRequest {
             session_id: None,
             lora_request: None,
             return_prompt_text: false,
+            attach_logprobs_to_blocks: false,
         }
     }
 

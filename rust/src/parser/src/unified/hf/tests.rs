@@ -718,6 +718,7 @@ fn stripped_reasoning_whitespace_keeps_its_tokens() {
             attributions: [TokenAttribution {
                 token_id: u32::try_from(index).unwrap(),
                 span: TokenSpan::Start(0..c.len_utf8() as u32),
+                sample: None,
             }]
             .into_iter()
             .collect(),
@@ -761,6 +762,7 @@ fn whitespace_stripped_inside_a_token_keeps_one_count() {
             attributions: [TokenAttribution {
                 token_id,
                 span: TokenSpan::Start(0..text.len() as u32),
+                sample: None,
             }]
             .into_iter()
             .collect(),
@@ -793,12 +795,14 @@ fn whitespace_stripped_inside_a_token_keeps_one_count() {
                             span: ZeroWidth(
                                 0,
                             ),
+                            sample: None,
                         },
                         TokenAttribution {
                             token_id: 2,
                             span: Continuation(
                                 0..4,
                             ),
+                            sample: None,
                         },
                     ],
                 },
@@ -812,6 +816,7 @@ fn whitespace_stripped_inside_a_token_keeps_one_count() {
                             span: Continuation(
                                 0..5,
                             ),
+                            sample: None,
                         },
                     ],
                 },

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::any::Any;
+use std::fmt;
 use std::mem::take;
 use std::ops::Range;
+use std::sync::Arc;
 
 use smallvec::SmallVec;
 
@@ -69,6 +72,43 @@ impl TokenSpan {
     }
 }
 
+/// Shared handle to the sampling record of one generated token occurrence.
+///
+/// Opaque to the decoder and the parsers, which only carry it along with the
+/// token's fragments: the record stays alive while a piece that can still
+/// report it does. Two handles are equal when they share the record.
+///
+/// The record sits behind one more box so the handle is a thin pointer: every
+/// attribution carries the field, sampled or not.
+#[derive(Clone)]
+pub struct TokenSample(Arc<Box<dyn Any + Send + Sync>>);
+
+impl TokenSample {
+    /// Share `record` as the sample of one token occurrence.
+    pub fn new<T: Any + Send + Sync>(record: Arc<T>) -> Self {
+        Self(Arc::new(Box::new(record)))
+    }
+
+    /// Return the record, if it is a `T`.
+    pub fn downcast<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.0.downcast_ref::<Arc<T>>().cloned()
+    }
+}
+
+impl fmt::Debug for TokenSample {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenSample")
+    }
+}
+
+impl PartialEq for TokenSample {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TokenSample {}
+
 /// One generated token and where it contributes to decoded text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenAttribution {
@@ -76,6 +116,9 @@ pub struct TokenAttribution {
     pub token_id: u32,
     /// Where the token contributes to the decoded text.
     pub span: TokenSpan,
+    /// The sampling record of this token occurrence, shared by all its
+    /// fragments, when a consumer attached one. The decoder attaches none.
+    pub sample: Option<TokenSample>,
 }
 
 /// Decoded text and the generated tokens attributed to it.
@@ -152,13 +195,30 @@ impl DecodedText {
             text,
             attributions: SmallVec::new(),
         };
-        for TokenAttribution { token_id, span } in take(&mut self.attributions) {
+        for TokenAttribution {
+            token_id,
+            span,
+            mut sample,
+        } in take(&mut self.attributions)
+        {
             let (before, after) = span.split_at(len);
             if let Some(span) = before {
-                prefix.attributions.push(TokenAttribution { token_id, span });
+                let sample = match after {
+                    Some(_) => sample.clone(),
+                    None => sample.take(),
+                };
+                prefix.attributions.push(TokenAttribution {
+                    token_id,
+                    span,
+                    sample,
+                });
             }
             if let Some(span) = after {
-                self.attributions.push(TokenAttribution { token_id, span });
+                self.attributions.push(TokenAttribution {
+                    token_id,
+                    span,
+                    sample,
+                });
             }
         }
         prefix
@@ -206,6 +266,7 @@ impl DecodedText {
             before.map(|span| TokenAttribution {
                 token_id: attribution.token_id,
                 span: span.offset_by(i64::from(byte_offset)),
+                sample: attribution.sample.clone(),
             })
         }));
     }
@@ -224,8 +285,8 @@ impl DecodedText {
         self.text.push_str(&other.text);
         self.attributions.extend(other.attributions.into_iter().map(|attribution| {
             TokenAttribution {
-                token_id: attribution.token_id,
                 span: attribution.span.offset_by(i64::from(byte_offset)),
+                ..attribution
             }
         }));
     }
@@ -370,6 +431,7 @@ impl AttributedTextBuffer {
             attributions.push(TokenAttribution {
                 token_id: attribution.token_id,
                 span,
+                sample: None,
             });
         }
 
@@ -397,6 +459,7 @@ impl AttributedTextBuffer {
             .map(|attribution| TokenAttribution {
                 token_id: attribution.token_id,
                 span: attribution.span.expect("finish requires every attribution to be resolved"),
+                sample: None,
             })
             .collect();
         let full = DecodedText {

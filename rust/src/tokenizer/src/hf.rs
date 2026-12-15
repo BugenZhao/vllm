@@ -945,19 +945,23 @@ mod tests {
             [
                 TokenAttribution {
                     token_id: 999,
-                    span: TokenSpan::ZeroWidth(0)
+                    span: TokenSpan::ZeroWidth(0),
+                    sample: None
                 },
                 TokenAttribution {
                     token_id: 1,
-                    span: TokenSpan::Start(0..1)
+                    span: TokenSpan::Start(0..1),
+                    sample: None
                 },
                 TokenAttribution {
                     token_id: 999,
-                    span: TokenSpan::ZeroWidth(1)
+                    span: TokenSpan::ZeroWidth(1),
+                    sample: None
                 },
                 TokenAttribution {
                     token_id: 2,
-                    span: TokenSpan::Start(1..2)
+                    span: TokenSpan::Start(1..2),
+                    sample: None
                 },
             ]
         );

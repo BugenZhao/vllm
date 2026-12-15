@@ -617,6 +617,7 @@ mod tests {
         TokenAttribution {
             token_id,
             span: TokenSpan::Start(span),
+            sample: None,
         }
     }
 

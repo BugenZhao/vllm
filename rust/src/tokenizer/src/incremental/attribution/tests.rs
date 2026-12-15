@@ -107,7 +107,11 @@ fn decoded(text: &str, token_ids: &[u32], spans: &[TokenSpan]) -> DecodedText {
             .iter()
             .copied()
             .zip(spans.iter().cloned())
-            .map(|(token_id, span)| TokenAttribution { token_id, span })
+            .map(|(token_id, span)| TokenAttribution {
+                token_id,
+                span,
+                sample: None,
+            })
             .collect(),
     }
 }

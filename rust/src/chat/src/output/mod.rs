@@ -18,10 +18,12 @@ use crate::error::Result;
 use crate::event::{AssistantBlockKind, ChatEvent, ChatTokenUsage};
 
 mod default;
+mod samples;
 mod structural_tag;
 mod structured;
 
 pub use default::{DefaultChatOutputProcessor, ResolvedParsers};
+pub use samples::SampledLogprobs;
 pub(crate) use structural_tag::apply_output_grammar;
 
 /// Internal assistant event before final assembly.
@@ -40,6 +42,8 @@ pub(crate) enum AssistantEvent {
         delta: String,
         /// Number of generated tokens attributed to this delta, when available.
         token_count: Option<usize>,
+        /// Sampled logprobs of the tokens first shown by this delta's kind.
+        logprobs: Vec<SampledLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
     /// Follows the content and tool-call deltas of its update, including

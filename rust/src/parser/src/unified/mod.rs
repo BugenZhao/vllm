@@ -188,6 +188,7 @@ mod tests {
             attributions: [TokenAttribution {
                 token_id: 1,
                 span: TokenSpan::Start(0..5),
+                sample: None,
             }]
             .into_iter()
             .collect(),
@@ -197,6 +198,7 @@ mod tests {
             attributions: [TokenAttribution {
                 token_id: 2,
                 span: TokenSpan::Start(0..3),
+                sample: None,
             }]
             .into_iter()
             .collect(),
@@ -207,6 +209,7 @@ mod tests {
             attributions: [TokenAttribution {
                 token_id: 3,
                 span: TokenSpan::ZeroWidth(0),
+                sample: None,
             }]
             .into_iter()
             .collect(),
@@ -220,14 +223,17 @@ mod tests {
                     TokenAttribution {
                         token_id: 1,
                         span: TokenSpan::Start(0..5),
+                        sample: None,
                     },
                     TokenAttribution {
                         token_id: 2,
                         span: TokenSpan::Start(5..8),
+                        sample: None,
                     },
                     TokenAttribution {
                         token_id: 3,
                         span: TokenSpan::ZeroWidth(8),
+                        sample: None,
                     },
                 ]
                 .into_iter()

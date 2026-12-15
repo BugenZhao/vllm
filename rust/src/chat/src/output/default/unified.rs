@@ -18,6 +18,7 @@ use vllm_text::output::{DecodedText, DecodedTextEvent, SampledDelta};
 use crate::Result;
 use crate::error::Error;
 use crate::event::{AssistantBlockKind, ChatTokenUsage};
+use crate::output::samples::{SampleAttacher, claim_logprobs};
 use crate::output::{AssistantEvent, DecodedTextEventStream, generate_tool_call_id};
 
 /// Per-stream unified parsing state.
@@ -52,12 +53,14 @@ impl UnifiedParserState {
     fn process_delta(&mut self, delta: DecodedText) -> Result<Vec<AssistantEvent>> {
         if self.parser_failed {
             self.open_call_index = None;
-            return Ok(text_event(AssistantBlockKind::Text, delta.text).into_iter().collect());
+            let mut events = Vec::new();
+            push_piece_delta(&mut events, AssistantBlockKind::Text, delta);
+            return Ok(events);
         }
 
-        // The parser consumes the delta; keep its text for the fallback path
-        // that re-emits it as plain text.
-        let fallback_text = delta.text.clone();
+        // The parser consumes the delta; keep it for the fallback path that
+        // re-emits it as plain text.
+        let fallback = delta.clone();
         let mut output = UnifiedParserOutput::default();
         match self.parser.parse_into(delta, &mut output) {
             Ok(()) => {
@@ -78,9 +81,9 @@ impl UnifiedParserState {
 
                 let recovered = self.parser.reset();
                 if recovered.text.is_empty() && events.is_empty() {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, fallback_text);
+                    push_piece_delta(&mut events, AssistantBlockKind::Text, fallback);
                 } else {
-                    push_text_delta(&mut events, AssistantBlockKind::Text, recovered.text);
+                    push_piece_delta(&mut events, AssistantBlockKind::Text, recovered);
                 }
                 Ok(events)
             }
@@ -112,7 +115,7 @@ impl UnifiedParserState {
                 self.parser_failed = true;
                 self.open_call_index = None;
                 let recovered = self.parser.reset();
-                push_text_delta(&mut events, AssistantBlockKind::Text, recovered.text);
+                push_piece_delta(&mut events, AssistantBlockKind::Text, recovered);
             }
         }
 
@@ -127,9 +130,9 @@ impl UnifiedParserState {
     ) -> Result<()> {
         for event in output.events {
             match event {
-                UnifiedParserEvent::Text(delta) => {
+                UnifiedParserEvent::Text(piece) => {
                     self.open_call_index = None;
-                    push_text_delta(events, AssistantBlockKind::Text, delta.text);
+                    push_piece_delta(events, AssistantBlockKind::Text, piece);
                 }
                 UnifiedParserEvent::Reasoning(piece) => {
                     self.open_call_index = None;
@@ -197,27 +200,9 @@ impl UnifiedParserState {
     }
 }
 
-/// Build one plain text event with no measured tokens, if `delta` is
-/// non-empty.
-fn text_event(kind: AssistantBlockKind, delta: String) -> Option<AssistantEvent> {
-    if delta.is_empty() {
-        return None;
-    }
-    Some(AssistantEvent::TextDelta {
-        kind,
-        delta,
-        token_count: None,
-    })
-}
-
-/// Push one plain text delta if it is non-empty.
-fn push_text_delta(events: &mut Vec<AssistantEvent>, kind: AssistantBlockKind, delta: String) {
-    if let Some(event) = text_event(kind, delta) {
-        events.push(event);
-    }
-}
-
-/// Push one attributed delta, counting its tokens, if its text is non-empty.
+/// Push one delta of `kind` for `piece` if its text is non-empty, with the
+/// sampled logprobs it is the first of its kind to show. Reasoning deltas
+/// count their tokens.
 fn push_piece_delta(
     events: &mut Vec<AssistantEvent>,
     kind: AssistantBlockKind,
@@ -226,11 +211,13 @@ fn push_piece_delta(
     if piece.text.is_empty() {
         return;
     }
-    let token_count = piece.token_count();
+    let token_count = (kind == AssistantBlockKind::Reasoning).then(|| piece.token_count());
+    let logprobs = claim_logprobs(&piece, kind);
     events.push(AssistantEvent::TextDelta {
         kind,
         delta: piece.text,
-        token_count: Some(token_count),
+        token_count,
+        logprobs,
     });
 }
 
@@ -239,6 +226,7 @@ fn push_piece_delta(
 pub(crate) async fn unified_event_stream(
     decoded_stream: impl DecodedTextEventStream,
     parser: Box<dyn UnifiedParser>,
+    mut samples: Option<SampleAttacher>,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
     pin_mut!(decoded_stream);
@@ -262,16 +250,24 @@ pub(crate) async fn unified_event_stream(
                 .await;
             }
             DecodedTextEvent::TextDelta {
-                decoded,
+                mut decoded,
                 sampled:
                     SampledDelta {
                         timestamp,
                         token_ids,
-                        logprobs,
+                        mut logprobs,
                         ..
                     },
                 finished,
             } => {
+                // The rows move to the text deltas of the tokens that produced
+                // them; the update keeps its token IDs.
+                if let Some(samples) = &mut samples {
+                    if let Some(logprobs) = logprobs.take() {
+                        samples.push_rows(logprobs.positions);
+                    }
+                    samples.attach(&mut decoded);
+                }
                 for next in state.process_delta(decoded)? {
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
@@ -445,7 +441,7 @@ mod tests {
         events: Vec<vllm_text::output::DecodedTextEvent>,
     ) -> Vec<AssistantEvent> {
         let stream = stream::iter(events.into_iter().map(Ok));
-        unified_event_stream(stream, Box::new(parser))
+        unified_event_stream(stream, Box::new(parser), None)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -471,6 +467,7 @@ mod tests {
             .map(|token_id| TokenAttribution {
                 token_id,
                 span: TokenSpan::Start(0..delta.len() as u32),
+                sample: None,
             })
             .collect();
         let mut output = UnifiedParserOutput::default();
@@ -543,7 +540,7 @@ mod tests {
                 vec![finished_delta(&format!("{prefix}{suffix}"))],
             ] {
                 let stream = stream::iter(chunks.into_iter().map(Ok));
-                let parsed = unified_event_stream(stream, Box::new(hermes_parser()));
+                let parsed = unified_event_stream(stream, Box::new(hermes_parser()), None);
                 let events = structured_chat_event_stream(parsed, None)
                     .collect::<Vec<_>>()
                     .await
@@ -588,7 +585,7 @@ mod tests {
         );
 
         let stream = stream::iter(vec![d1, d2].into_iter().map(Ok));
-        let events = unified_event_stream(stream, Box::new(parser))
+        let events = unified_event_stream(stream, Box::new(parser), None)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -636,6 +633,7 @@ mod tests {
                 kind: AssistantBlockKind::Reasoning,
                 delta: "thinking".to_string(),
                 token_count: Some(0),
+                logprobs: Vec::new(),
             }]
         );
     }
@@ -683,6 +681,7 @@ mod tests {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "thinking".to_string(),
                     token_count: Some(0),
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::ToolCallStart {
                     id: "call_test".to_string(),
@@ -713,6 +712,7 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: "visible ".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::ToolCallStart {
                     id: "call_test".to_string(),
@@ -753,6 +753,7 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: " done".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
             ]
         );
@@ -776,16 +777,19 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: "committed".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "later".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
             ]
         );
@@ -807,6 +811,7 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(0),
@@ -847,17 +852,20 @@ mod tests {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "think".to_string(),
                     token_count: Some(2),
+                    logprobs: Vec::new(),
                 },
                 // Non-reasoning deltas carry no token count.
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "more".to_string(),
                     token_count: Some(3),
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(5),
@@ -882,7 +890,13 @@ mod tests {
             let mut output = UnifiedParserOutput::default();
             output.push_reasoning(DecodedText {
                 text: delta.to_string(),
-                attributions: [TokenAttribution { token_id: 7, span }].into_iter().collect(),
+                attributions: [TokenAttribution {
+                    token_id: 7,
+                    span,
+                    sample: None,
+                }]
+                .into_iter()
+                .collect(),
             });
             output
         };
@@ -922,11 +936,13 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "tail".to_string(),
                     token_count: Some(2),
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(2),
@@ -965,11 +981,13 @@ mod tests {
                     kind: AssistantBlockKind::Text,
                     delta: "visible".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "tail".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::LogprobsDelta {
                     logprobs: None,
@@ -1015,22 +1033,26 @@ mod tests {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "think".to_string(),
                     token_count: Some(2),
+                    logprobs: Vec::new(),
                 },
                 // Committed reasoning still counts before the failure fallback.
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Reasoning,
                     delta: "more".to_string(),
                     token_count: Some(3),
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "buffered".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::TextDelta {
                     kind: AssistantBlockKind::Text,
                     delta: "later".to_string(),
                     token_count: None,
+                    logprobs: Vec::new(),
                 },
                 AssistantEvent::Done {
                     usage: done_usage(5),
@@ -1071,7 +1093,7 @@ mod tests {
                 finished_delta("world<|\"|>"),
             ];
             let stream = stream::iter(events.into_iter().map(Ok));
-            let events = unified_event_stream(stream, Box::new(parser))
+            let events = unified_event_stream(stream, Box::new(parser), None)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1082,6 +1104,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: prefix.to_string(),
                 token_count: None,
+                logprobs: Vec::new(),
             });
             let done = AssistantEvent::Done {
                 usage: done_usage(0),
@@ -1124,7 +1147,7 @@ mod tests {
                 .map(|delta| Ok(decoded_delta(delta)))
                 .chain([Ok(finished_delta(last))])
                 .collect();
-            let events = unified_event_stream(stream::iter(events), Box::new(parser))
+            let events = unified_event_stream(stream::iter(events), Box::new(parser), None)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1143,6 +1166,212 @@ mod tests {
                 })
                 .collect();
             assert_eq!(text, "Checking the weather. ", "deltas: {deltas:?}");
+        }
+    }
+
+    /// Sampled logprobs attached to blocks through the real text layer: the
+    /// decoder clock, the sampling clock and the parser together.
+    mod block_logprobs {
+        use std::sync::Arc;
+
+        use futures::{TryStreamExt as _, stream};
+        use vllm_llm::{FinishReason, GenerateOutput, Logprobs, PositionLogprobs, TokenLogprob};
+        use vllm_parser::reasoning::{Qwen3ReasoningParser, ReasoningParserContext};
+        use vllm_parser::tool::test_utils::test_tools;
+        use vllm_parser::tool::{Qwen3JsonToolParser, ToolParserContext};
+        use vllm_parser::unified::{CombinedParser, UnifiedParser};
+        use vllm_text::output::{TextDecodeOptions, decoded_text_event_stream};
+        use vllm_tokenizer::DynTokenizer;
+        use vllm_tokenizer::test_utils::TestTokenizer;
+
+        use crate::event::{AssistantBlockKind, ChatEvent};
+        use crate::output::default::unified::unified_event_stream;
+        use crate::output::samples::SampleAttacher;
+        use crate::output::structured::structured_chat_event_stream;
+
+        const THINK_ID: u32 = 300;
+        const THINK_END_ID: u32 = 301;
+        const YES_ID: u32 = 302;
+        const EOS_ID: u32 = 303;
+
+        fn tokenizer() -> DynTokenizer {
+            Arc::new(
+                TestTokenizer::new()
+                    .with_regular_token("<think>", THINK_ID)
+                    .with_regular_token("</think>", THINK_END_ID)
+                    .with_regular_token("Yes", YES_ID)
+                    .with_special_token("<eos>", EOS_ID),
+            )
+        }
+
+        /// What one request's chat events report per block kind: text, and the
+        /// generation positions whose rows the deltas carry, in order.
+        #[derive(Debug, Default, PartialEq)]
+        struct Reported {
+            reasoning: (String, Vec<usize>),
+            answer: (String, Vec<usize>),
+            tool_arguments: String,
+            update_rows: usize,
+        }
+
+        /// Run `token_ids`, delivered in updates of the given sizes (all at
+        /// once when buffered), through the text layer, a Qwen3 reasoning and
+        /// JSON tool parser and block assembly. Position `i` samples logprob
+        /// `-i`.
+        async fn report(token_ids: &[u32], updates: &[usize], buffered: bool) -> Reported {
+            assert_eq!(updates.iter().sum::<usize>(), token_ids.len());
+            let tokenizer = tokenizer();
+            let mut outputs = Vec::new();
+            let mut start = 0;
+            for (index, &len) in updates.iter().enumerate() {
+                let tokens = token_ids[start..start + len].to_vec();
+                let last = index + 1 == updates.len();
+                let prompt = (index == 0).then(|| Arc::from([THINK_ID]));
+                let mut output = GenerateOutput::for_test(
+                    prompt,
+                    tokens.clone(),
+                    last.then_some(FinishReason::Stop(None)),
+                );
+                output.logprobs = Some(Logprobs {
+                    positions: (start..start + len)
+                        .zip(tokens)
+                        .map(|(position, token_id)| PositionLogprobs {
+                            entries: vec![TokenLogprob {
+                                token_id,
+                                logprob: -(position as f32),
+                                rank: 1,
+                            }],
+                        })
+                        .collect(),
+                });
+                outputs.push(Ok(output));
+                start += len;
+            }
+            let decoded = decoded_text_event_stream(
+                "test".to_string(),
+                tokenizer.clone(),
+                stream::iter(outputs),
+                TextDecodeOptions::default(),
+                !buffered,
+            )
+            .map_err(crate::Error::from);
+
+            let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
+                tokenizer: tokenizer.clone(),
+            })
+            .unwrap();
+            let tool = Qwen3JsonToolParser::create(ToolParserContext {
+                tools: &test_tools(),
+                tokenizer: tokenizer.clone(),
+            })
+            .unwrap();
+            let mut parser = CombinedParser::new(Some(reasoning), Some(tool));
+            parser.initialize(&[THINK_ID]).unwrap();
+            let parsed =
+                unified_event_stream(decoded, Box::new(parser), Some(SampleAttacher::default()));
+            let events: Vec<ChatEvent> =
+                structured_chat_event_stream(parsed, None).try_collect().await.unwrap();
+
+            let mut reported = Reported::default();
+            for event in events {
+                match event {
+                    ChatEvent::BlockDelta {
+                        kind,
+                        delta,
+                        logprobs,
+                        ..
+                    } => {
+                        let (text, positions) = match kind {
+                            AssistantBlockKind::Reasoning => &mut reported.reasoning,
+                            AssistantBlockKind::Text => &mut reported.answer,
+                            AssistantBlockKind::ToolCall => unreachable!(),
+                        };
+                        text.push_str(&delta);
+                        positions
+                            .extend(logprobs.iter().map(|row| -row.entries[0].logprob as usize));
+                    }
+                    ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
+                        reported.tool_arguments.push_str(&delta);
+                    }
+                    ChatEvent::LogprobsDelta { logprobs, .. } => {
+                        reported.update_rows += logprobs.map_or(0, |rows| rows.positions.len());
+                    }
+                    _ => {}
+                }
+            }
+            reported
+        }
+
+        /// The same rows per kind however the engine chunks the output, and
+        /// in buffered mode.
+        async fn report_every_chunking(token_ids: &[u32]) -> Reported {
+            let all = report(token_ids, &[token_ids.len()], false).await;
+            let one_by_one = report(token_ids, &vec![1; token_ids.len()], false).await;
+            let buffered = report(token_ids, &[token_ids.len()], true).await;
+            assert_eq!(one_by_one, all, "one token per update");
+            assert_eq!(buffered, all, "buffered");
+            all
+        }
+
+        fn encode(text: &str) -> Vec<u32> {
+            tokenizer().encode(text, false).unwrap()
+        }
+
+        /// The opening example of the design: the reasoning `Yes` and the
+        /// answer `Yes` share a token ID but are different predictions.
+        #[tokio::test]
+        async fn rows_belong_to_the_occurrence_each_kind_shows() {
+            let token_ids = [YES_ID, THINK_END_ID, YES_ID, b'.' as u32, EOS_ID];
+
+            let reported = report_every_chunking(&token_ids).await;
+
+            assert_eq!(reported.reasoning, ("Yes".to_string(), vec![0]));
+            assert_eq!(reported.answer, ("Yes.".to_string(), vec![2, 3]));
+            assert_eq!(reported.update_rows, 0, "the rows moved to the blocks");
+        }
+
+        /// A newline the tool parser holds as a possible call opener keeps its
+        /// row when ordinary text follows, and loses it with the framing.
+        #[tokio::test]
+        async fn held_marker_prefix_keeps_its_row_until_resolved() {
+            let mut token_ids = vec![THINK_END_ID];
+            token_ids.extend(encode("A\nB"));
+            token_ids.push(EOS_ID);
+            let reported = report_every_chunking(&token_ids).await;
+            assert_eq!(reported.answer, ("A\nB".to_string(), vec![1, 2, 3]));
+
+            let mut token_ids = vec![THINK_END_ID];
+            let call = r#"{"name": "get_weather", "arguments": {}}"#;
+            token_ids.extend(encode(&format!("A\n<tool_call>\n{call}\n</tool_call>\nC")));
+            token_ids.push(EOS_ID);
+            let reported = report_every_chunking(&token_ids).await;
+            assert_eq!(reported.tool_arguments, "{}");
+            let c = token_ids.len() - 2;
+            assert_eq!(reported.answer, ("A\nC".to_string(), vec![1, c - 1, c]));
+        }
+
+        /// After a malformed call, the parser's uncommitted text comes back as
+        /// answer text with the rows of its tokens.
+        #[tokio::test]
+        async fn recovered_text_keeps_its_rows() {
+            let mut token_ids = vec![b'r' as u32, THINK_END_ID];
+            token_ids.extend(encode("A\n<tool_call>\n{bad} z"));
+            token_ids.push(EOS_ID);
+
+            let reported = report_every_chunking(&token_ids).await;
+
+            assert_eq!(reported.reasoning, ("r".to_string(), vec![0]));
+            let (text, positions) = &reported.answer;
+            assert!(
+                text.starts_with('A') && text.ends_with("{bad} z"),
+                "{text:?}"
+            );
+            // Every reported row belongs to a token whose text is shown, once.
+            let shown = positions
+                .iter()
+                .map(|&position| tokenizer().decode(&[token_ids[position]], false).unwrap())
+                .collect::<String>();
+            assert_eq!(&shown, text);
         }
     }
 }

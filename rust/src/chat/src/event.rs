@@ -11,6 +11,7 @@ use vllm_llm::{PromptCacheUsage, RequestTimestamps, TokenUsage, WeightVersionSpa
 use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs};
 
 use crate::FinishReason;
+use crate::output::SampledLogprobs;
 
 /// One finalized assistant tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +210,10 @@ pub enum ChatEvent {
         delta: String,
         /// Number of generated tokens attributed to this delta, when available.
         token_count: Option<usize>,
+        /// Sampled logprobs of the tokens this delta is the first of its kind
+        /// to show, in generation order, when the request attaches logprobs
+        /// to blocks.
+        logprobs: Vec<SampledLogprobs>,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
     /// Follows the content and tool-call deltas of its update, including

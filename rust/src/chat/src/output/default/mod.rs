@@ -14,6 +14,7 @@ use xgrammar_structural_tag::format::Format;
 
 pub use self::parsers::ResolvedParsers;
 use self::unified::unified_event_stream;
+use super::samples::SampleAttacher;
 use super::structural_tag::answer_format;
 use super::structured::structured_chat_event_stream;
 use crate::error::Result;
@@ -31,6 +32,8 @@ use crate::{Error, Result as ChatResult};
 pub struct DefaultChatOutputProcessor {
     parser: Box<dyn UnifiedParser>,
     max_tool_calls: Option<usize>,
+    /// Whether text block deltas carry the sampled logprobs of their tokens.
+    attach_logprobs: bool,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -74,6 +77,7 @@ impl DefaultChatOutputProcessor {
         Ok(Self {
             parser,
             max_tool_calls: request.max_tool_calls(),
+            attach_logprobs: request.attach_logprobs_to_blocks,
             grammar_inputs: Some(GrammarInputs {
                 tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
@@ -93,6 +97,7 @@ impl DefaultChatOutputProcessor {
         Self {
             parser: Box::new(CombinedParser::plain_text_only()),
             max_tool_calls: None,
+            attach_logprobs: false,
             grammar_inputs: None,
         }
     }
@@ -131,7 +136,8 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
-        let parsed = unified_event_stream(decoded, self.parser);
+        let samples = self.attach_logprobs.then(SampleAttacher::default);
+        let parsed = unified_event_stream(decoded, self.parser, samples);
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 
         Ok(structured.boxed())
