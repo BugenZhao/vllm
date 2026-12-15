@@ -221,6 +221,39 @@ async fn responses_log_outputs_keeps_deltas_before_a_stream_error() {
     .assert_eq(&logs);
 }
 
+/// A custom tool call's streamed input is logged like function arguments,
+/// including the input released when the stream fails mid-call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_log_outputs_logs_custom_tool_input_deltas() {
+    let mut failing = custom_tool_call_output_specs("apply_patch");
+    failing.truncate(2);
+    failing.push((vec![UNKNOWN_DECODE_TOKEN_ID], None));
+    let mut logs = Vec::new();
+    for specs in [custom_tool_call_output_specs("apply_patch"), failing] {
+        let output = output_logs_for_request(
+            log_outputs(crate::config::OutputLogging::CompleteAndDeltas),
+            specs,
+            "/v1/responses",
+            json!({"input": "Fix the typo.", "stream": true, "tools": [apply_patch_custom_tool()]}),
+        )
+        .await;
+        logs.push(
+            output
+                .lines()
+                .filter(|line| line.starts_with("INFO") && line.contains("stream=\"delta\""))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    expect_test::expect![[r#"
+        INFO message=generated response stream="delta" output="[tool_calls: *** Begin Patch\n\"x]"
+        INFO message=generated response stream="delta" output="[tool_calls: \"\n*** End Patch]" finish_reason="stop"
+        ---
+        INFO message=generated response stream="delta" output="[tool_calls: *** Begin Patch\n\"x]"
+        INFO message=generated response stream="delta" output="[tool_calls: {\"input\":\"*** Begin Patch\\n\\\"x]""#]].assert_eq(&logs.join("\n---\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_empty_model_uses_served_model() {

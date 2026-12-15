@@ -386,6 +386,9 @@ async fn responses_event_stream(
             Err(error) => {
                 error!(error = %error.as_report(), "responses stream failed");
                 for event in items.on_stream_end(None) {
+                    if let Some(delta_log) = delta_log.as_mut() {
+                        record_sent_output(&mut delta_log.current, &event);
+                    }
                     y.yield_ok(event).await;
                 }
                 let failed = failed_response(
@@ -443,7 +446,8 @@ fn record_sent_output(output: &mut UpdateOutput, event: &ResponseStreamEvent) {
         ResponseStreamEvent::ReasoningTextDelta { delta, .. } => {
             output.push_block_delta(AssistantBlockKind::Reasoning, delta);
         }
-        ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. } => {
+        ResponseStreamEvent::FunctionCallArgumentsDelta { delta, .. }
+        | ResponseStreamEvent::CustomToolCallInputDelta { delta, .. } => {
             output.tool_arguments.push_str(delta);
         }
         _ => {}
