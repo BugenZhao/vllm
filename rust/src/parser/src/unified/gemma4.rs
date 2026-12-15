@@ -245,7 +245,15 @@ impl UnifiedParser for Gemma4UnifiedParser {
                 parse_next_gemma4_event(input, &mut self.mode)
             })?
         } {
-            let piece = self.buffer.drain_prefix(consumed_len);
+            // A completed call's text is dropped with its tokens, so it is not
+            // copied out of the buffer.
+            let piece = match event {
+                Gemma4Event::ToolCall { .. } | Gemma4Event::NameOnlyToolCall { .. } => {
+                    self.buffer.discard_prefix(consumed_len);
+                    DecodedText::default()
+                }
+                _ => self.buffer.drain_prefix(consumed_len),
+            };
             self.apply_event(event, piece, output)?;
         }
 

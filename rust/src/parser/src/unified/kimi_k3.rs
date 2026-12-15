@@ -221,7 +221,7 @@ enum KimiK3Mode {
         /// The reasoning emitted so far in this channel. A `response` close
         /// here means the model skipped the channel and this text was its
         /// reply.
-        reasoning: DecodedText,
+        reasoning: String,
     },
     /// Inside the `response` channel.
     Response,
@@ -316,7 +316,7 @@ impl KimiK3UnifiedParser {
         };
         self.mode = match tag.trim() {
             "think" => KimiK3Mode::PrefilledReasoning {
-                reasoning: DecodedText::default(),
+                reasoning: String::new(),
             },
             "response" => KimiK3Mode::Response,
             _ => KimiK3Mode::Idle,
@@ -333,7 +333,7 @@ impl KimiK3UnifiedParser {
             KimiK3Event::Text => output.push_text(piece),
             KimiK3Event::Reasoning => {
                 if let KimiK3Mode::PrefilledReasoning { reasoning } = &mut self.mode {
-                    reasoning.append(piece.clone());
+                    reasoning.push_str(&piece.text);
                 }
                 output.push_reasoning(piece);
             }
@@ -347,11 +347,12 @@ impl KimiK3UnifiedParser {
                 // recalled, so a skipped channel's reply is replayed as
                 // content, like Python's streaming path. The output is the
                 // same however the text is chunked, so non-streaming gets
-                // both fields too.
+                // both fields too. Its tokens belong to the reasoning that
+                // first showed them, so the replay is unattributed.
                 if let KimiK3Mode::PrefilledReasoning { reasoning } =
                     std::mem::replace(&mut self.mode, KimiK3Mode::Epilogue)
                 {
-                    output.push_text(reasoning);
+                    output.push_text(DecodedText::unattributed(reasoning));
                 }
             }
             KimiK3Event::ToolsOpen => self.mode = KimiK3Mode::Tools,
