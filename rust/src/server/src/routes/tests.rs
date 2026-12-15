@@ -16842,6 +16842,88 @@ async fn tokenize_chat_empty_messages_returns_400() {
     assert_eq!(json["error"]["type"], "BadRequestError");
 }
 
+/// Chat `/tokenize` takes `mm_processor_kwargs` and `media_io_kwargs` like
+/// chat completions: without `--trust-request-mm-kwargs` a non-empty map is
+/// Python's 400 and an empty one is accepted; with it, request processor
+/// kwargs change how many tokens an image expands to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_chat_honors_request_mm_kwargs() {
+    let (mut app, _engine_task) = test_app().await;
+    let text = |kwargs: serde_json::Value| {
+        let mut request = json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        request.as_object_mut().unwrap().extend(kwargs.as_object().unwrap().clone());
+        request
+    };
+    let (status, json) = post_json(
+        &mut app,
+        "/tokenize",
+        text(json!({"mm_processor_kwargs": {}, "media_io_kwargs": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    for (kwargs, param) in [
+        (
+            json!({"mm_processor_kwargs": {"max_pixels": 3136}}),
+            "mm_processor_kwargs",
+        ),
+        (
+            json!({"media_io_kwargs": {"video": {"num_frames": 4}}}),
+            "media_io_kwargs",
+        ),
+    ] {
+        let (status, json) = post_json(&mut app, "/tokenize", text(kwargs)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["error"]["param"], param, "{json}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("Per-request {param} are disabled")),
+            "{message}"
+        );
+    }
+
+    let startup =
+        serde_json::from_value(json!({"min_pixels": 12544, "max_pixels": 12544})).unwrap();
+    let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-tokenize-mm-kwargs",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::with_multimodal_model_info(
+            qwen_multimodal_model_info_with_options(
+                Default::default(),
+                startup,
+                &Default::default(),
+            ),
+        )),
+    )
+    .await;
+    let mut app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat.with_trust_request_mm_kwargs(true),
+    )));
+    let mut counts = Vec::new();
+    for kwargs in [json!(null), json!({"min_pixels": 3136, "max_pixels": 3136})] {
+        let (status, json) = post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": TINY_PNG_DATA_URI}},
+                ]}],
+                "mm_processor_kwargs": kwargs,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        counts.push(json["count"].as_u64().unwrap());
+    }
+    // The 16 image tokens become 4.
+    assert_eq!(counts[0] - counts[1], 12, "{counts:?}");
+}
+
 /// Python renders an empty user turn, so empty content is accepted here too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]

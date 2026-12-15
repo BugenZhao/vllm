@@ -44,7 +44,7 @@ pub async fn tokenize(
 
     let (tokens, want_strs) = match body {
         TokenizeRequest::Completion(req) => tokenize_completion(&state, &request_id, req).await?,
-        TokenizeRequest::Chat(req) => tokenize_chat(&state, &request_id, req).await?,
+        TokenizeRequest::Chat(req) => tokenize_chat(&state, &request_id, *req).await?,
     };
 
     let token_strs = want_strs.then(|| token_strs(&tokenizer, &tokens));

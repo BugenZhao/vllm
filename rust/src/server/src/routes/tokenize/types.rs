@@ -22,7 +22,7 @@ use crate::routes::openai::utils::types::{ChatMessage, ReasoningEffort, Tool, de
 /// chat variant; any other as the completion variant.
 #[derive(Debug, Clone)]
 pub enum TokenizeRequest {
-    Chat(TokenizeChatRequest),
+    Chat(Box<TokenizeChatRequest>),
     Completion(TokenizeCompletionRequest),
 }
 
@@ -33,7 +33,7 @@ impl<'de> Deserialize<'de> for TokenizeRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         let request = if value.get("messages").is_some_and(Value::is_array) {
-            TokenizeChatRequest::deserialize(value).map(Self::Chat)
+            TokenizeChatRequest::deserialize(value).map(|request| Self::Chat(Box::new(request)))
         } else {
             TokenizeCompletionRequest::deserialize(value).map(Self::Completion)
         };
@@ -105,6 +105,13 @@ pub struct TokenizeChatRequest {
     pub documents: Option<Vec<ChatDocument>>,
     /// Output format to include in model-specific chat rendering.
     pub response_format: Option<Box<ResponseFormat>>,
+    /// Per-request media loading options, keyed by modality, as in chat
+    /// completions.
+    #[serde(default)]
+    pub media_io_kwargs: Option<HashMap<String, Value>>,
+    /// Per-request multimodal processor options, as in chat completions.
+    #[serde(default)]
+    pub mm_processor_kwargs: Option<HashMap<String, Value>>,
     #[serde(default)]
     pub tools: Option<Vec<Tool>>,
 }
@@ -160,8 +167,8 @@ impl TokenizeChatRequest {
             session_id: None,
             lora_request: None,
             return_prompt_text: false,
-            mm_processor_kwargs: Default::default(),
-            media_io_kwargs: Default::default(),
+            mm_processor_kwargs: self.mm_processor_kwargs.unwrap_or_default(),
+            media_io_kwargs: self.media_io_kwargs.unwrap_or_default(),
         })
     }
 }
@@ -321,6 +328,8 @@ mod tests {
             reasoning_effort: None,
             documents: None,
             response_format: None,
+            media_io_kwargs: None,
+            mm_processor_kwargs: None,
             tools: None,
         };
 
