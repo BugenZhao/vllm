@@ -2023,7 +2023,11 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
+    const ROUTES: [(&str, &str); 3] = [
+        ("POST", "/v1/chat/completions/derender"),
+        ("POST", "/v1/completions/derender"),
+        ("GET", "/inference/v1/render_fingerprint"),
+    ];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),
@@ -2039,17 +2043,17 @@ async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
             ..RouteGates::default()
         },
     );
-    for uri in ROUTES {
-        assert_route_not_supported(&enabled, "POST", uri, uri).await;
+    for (method, uri) in ROUTES {
+        assert_route_not_supported(&enabled, method, uri, uri).await;
     }
 
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ROUTES {
+    for (method, uri) in ROUTES {
         let response = disabled
             .clone()
             .call(
                 Request::builder()
-                    .method("POST")
+                    .method(method)
                     .uri(uri)
                     .body(Body::from("not JSON"))
                     .expect("build request"),
@@ -2947,6 +2951,13 @@ fn metric_delta(
 ) -> f64 {
     metric_value(rendered_after, metric, labels).unwrap_or(0.0)
         - metric_value(rendered_before, metric, labels).unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn render_server_render_fingerprint_is_not_supported() {
+    let app = test_render_app();
+    let route = "/inference/v1/render_fingerprint";
+    assert_route_not_supported(&app, "GET", route, route).await;
 }
 
 #[tokio::test]

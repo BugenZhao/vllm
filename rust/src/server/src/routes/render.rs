@@ -60,6 +60,11 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
             "/v1/responses/render",
             post(render_responses::<RenderState>),
         )
+        // TODO: serve the render fingerprint once Rust computes it.
+        .route(
+            "/inference/v1/render_fingerprint",
+            get(super::not_supported),
+        )
         .with_state(state)
         .layer(request_body_layer(Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))
         .layer(from_fn(crate::middleware::track_http_metrics))

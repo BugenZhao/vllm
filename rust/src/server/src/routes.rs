@@ -33,7 +33,7 @@ use axum::Router;
 use axum::extract::{MatchedPath, Request};
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::routing::{MethodRouter, get, post};
+use axum::routing::{MethodFilter, MethodRouter, get, on, post};
 use tower::ServiceExt as _;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
@@ -48,8 +48,12 @@ const SCALE_OUT_DISABLED_MESSAGE: &str =
 
 /// Scale-out routes that Python registers together with
 /// `/inference/v1/generate` but the Rust frontend does not implement yet.
-const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[&str] =
-    &["/v1/chat/completions/derender", "/v1/completions/derender"];
+const UNIMPLEMENTED_SCALE_OUT_ROUTES: &[(MethodFilter, &str)] = &[
+    (MethodFilter::POST, "/v1/chat/completions/derender"),
+    (MethodFilter::POST, "/v1/completions/derender"),
+    // TODO: serve the render fingerprint once Rust computes it.
+    (MethodFilter::GET, "/inference/v1/render_fingerprint"),
+];
 
 async fn disabled_scale_out() -> (StatusCode, Json<ErrorResponse>) {
     (
@@ -215,16 +219,16 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             router = router.route(path, handler);
         }
         // TODO: implement the remaining scale-out routes.
-        for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(not_supported));
+        for &(method, path) in UNIMPLEMENTED_SCALE_OUT_ROUTES {
+            router = router.route(path, on(method, not_supported));
         }
     } else {
         info!("{SCALE_OUT_DISABLED_MESSAGE}");
         for (path, _) in scale_out_routes {
             router = router.route(path, post(disabled_scale_out));
         }
-        for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(disabled_scale_out));
+        for &(method, path) in UNIMPLEMENTED_SCALE_OUT_ROUTES {
+            router = router.route(path, on(method, disabled_scale_out));
         }
     }
 
