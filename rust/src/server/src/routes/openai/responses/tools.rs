@@ -24,8 +24,8 @@ use serde_json::{Map, Value, json};
 use vllm_chat::ChatTool;
 
 use super::types::{
-    CustomTool, CustomToolFormat, NamespaceTool, NamespacedTool, ResponseInputItem, ResponsesInput,
-    ResponsesTool, ToolSearchTool,
+    CustomTool, CustomToolFormat, CustomToolGrammar, NamespaceTool, NamespacedTool,
+    ResponseInputItem, ResponsesInput, ResponsesTool, ToolSearchTool,
 };
 use crate::error::{ApiError, bail_invalid_request};
 
@@ -164,10 +164,10 @@ pub(crate) struct ResponsesToolNames {
 impl ResponsesToolNames {
     /// Convert the request tools to the function tools the model is shown, in
     /// request order, together with the names to map calls back.
-    pub(super) fn convert(tools: &[ResponsesTool]) -> Result<(Vec<ChatTool>, Self), ApiError> {
+    pub(super) fn convert(tools: &[ResponsesTool]) -> (Vec<ChatTool>, Self) {
         let mut names = Self::default();
-        let chat_tools = names.convert_tools(tools, &[])?;
-        Ok((chat_tools, names))
+        let chat_tools = names.convert_tools(tools, &[]);
+        (chat_tools, names)
     }
 
     /// Convert the tools a `tool_search_output` item loaded like the request
@@ -185,16 +185,12 @@ impl ResponsesToolNames {
                 "tool_search_output items cannot load a tool_search tool."
             );
         }
-        self.convert_tools(tools, declared)
+        Ok(self.convert_tools(tools, declared))
     }
 
     /// Convert `tools` to function tools, recording the flat names of
     /// namespaced functions except those in `declared`.
-    fn convert_tools(
-        &mut self,
-        tools: &[ResponsesTool],
-        declared: &[ChatTool],
-    ) -> Result<Vec<ChatTool>, ApiError> {
+    fn convert_tools(&mut self, tools: &[ResponsesTool], declared: &[ChatTool]) -> Vec<ChatTool> {
         let mut chat_tools = Vec::with_capacity(tools.len());
         for tool in tools {
             match tool {
@@ -202,13 +198,6 @@ impl ResponsesToolNames {
                     chat_tools.push(ChatTool::from(function.clone()));
                 }
                 ResponsesTool::Custom(tool) => {
-                    if matches!(tool.format, Some(CustomToolFormat::Grammar(_))) {
-                        bail_invalid_request!(
-                            param = "tools",
-                            "Custom tools with a grammar format are not supported; only \
-                             free-form text custom tools are accepted."
-                        );
-                    }
                     if !declared.iter().any(|declared| declared.name == tool.name) {
                         self.custom.insert(tool.name.clone());
                     }
@@ -251,7 +240,7 @@ impl ResponsesToolNames {
                 | ResponsesTool::WebSearchPreview20250311(_) => {}
             }
         }
-        Ok(chat_tools)
+        chat_tools
     }
 
     /// Whether a call of `called_name` is a tool search call.
@@ -375,24 +364,40 @@ fn tool_search_function(tool: &ToolSearchTool) -> ChatTool {
 const CUSTOM_TOOL_INPUT_KEY: &str = "input";
 
 /// The function a `custom` tool is shown as: one string argument carrying
-/// the tool's free-form input.
+/// the tool's free-form input. A grammar format is written into the
+/// description, as Python does; nothing constrains the input to it.
 fn custom_tool_function(tool: &CustomTool) -> ChatTool {
+    let description = match &tool.format {
+        Some(CustomToolFormat::Grammar(CustomToolGrammar { syntax, definition })) => {
+            let guidance = format!(
+                "The `{CUSTOM_TOOL_INPUT_KEY}` argument must match this {} grammar:\n{definition}",
+                syntax.as_str()
+            );
+            Some(match &tool.description {
+                Some(description) if !description.is_empty() => {
+                    format!("{description}\n\n{guidance}")
+                }
+                _ => guidance,
+            })
+        }
+        Some(CustomToolFormat::Text) | None => tool.description.clone(),
+    };
     ChatTool {
         name: tool.name.clone(),
-        description: tool.description.clone(),
+        description,
         parameters: json!({
             "type": "object",
             "properties": {
                 CUSTOM_TOOL_INPUT_KEY: {
                     "type": "string",
-                    "description": "The freeform text payload for this tool."
+                    "description": "The text payload for this tool."
                 }
             },
             "required": [CUSTOM_TOOL_INPUT_KEY],
             "additionalProperties": false
         }),
         strict: None,
-        defer_loading: None,
+        defer_loading: tool.defer_loading,
     }
 }
 
@@ -588,7 +593,7 @@ mod tests {
             }
         ]));
 
-        let (shown, _) = ResponsesToolNames::convert(&tools).expect("convert tools");
+        let (shown, _) = ResponsesToolNames::convert(&tools);
 
         let names = shown.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["lookup", "crm__get_contact"]);
@@ -619,9 +624,18 @@ mod tests {
             "description": "Edit files.",
             "format": {"type": "text"},
             "defer_loading": true
+        }, {
+            "type": "custom",
+            "name": "sql",
+            "format": {"type": "grammar", "syntax": "regex", "definition": "SELECT .*"}
+        }, {
+            "type": "custom",
+            "name": "math",
+            "description": "Evaluate.",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: NUMBER"}
         }]));
 
-        let (shown, names) = ResponsesToolNames::convert(&tools).expect("convert tools");
+        let (shown, names) = ResponsesToolNames::convert(&tools);
 
         expect![[r#"
             [
@@ -635,7 +649,51 @@ mod tests {
                         "properties": Object {
                             "input": Object {
                                 "type": String("string"),
-                                "description": String("The freeform text payload for this tool."),
+                                "description": String("The text payload for this tool."),
+                            },
+                        },
+                        "required": Array [
+                            String("input"),
+                        ],
+                        "additionalProperties": Bool(false),
+                    },
+                    strict: None,
+                    defer_loading: Some(
+                        true,
+                    ),
+                },
+                Tool {
+                    name: "sql",
+                    description: Some(
+                        "The `input` argument must match this regex grammar:\nSELECT .*",
+                    ),
+                    parameters: Object {
+                        "type": String("object"),
+                        "properties": Object {
+                            "input": Object {
+                                "type": String("string"),
+                                "description": String("The text payload for this tool."),
+                            },
+                        },
+                        "required": Array [
+                            String("input"),
+                        ],
+                        "additionalProperties": Bool(false),
+                    },
+                    strict: None,
+                    defer_loading: None,
+                },
+                Tool {
+                    name: "math",
+                    description: Some(
+                        "Evaluate.\n\nThe `input` argument must match this lark grammar:\nstart: NUMBER",
+                    ),
+                    parameters: Object {
+                        "type": String("object"),
+                        "properties": Object {
+                            "input": Object {
+                                "type": String("string"),
+                                "description": String("The text payload for this tool."),
                             },
                         },
                         "required": Array [
@@ -753,8 +811,7 @@ mod tests {
         let (_, names) = ResponsesToolNames::convert(&request_tools(json!([
             {"type": "function", "name": "lookup"},
             namespace("mcp__computer_use", &["get_app_state"]),
-        ])))
-        .expect("convert tools");
+        ])));
 
         assert_eq!(
             names.decode("mcp__computer_use__get_app_state"),
@@ -778,7 +835,7 @@ mod tests {
             namespace("crm", &["get_contact", "lookup", "search"]),
             namespace("docs", &["search"]),
         ]));
-        let (_, names) = ResponsesToolNames::convert(&tools).expect("convert tools");
+        let (_, names) = ResponsesToolNames::convert(&tools);
         let resolve = |name: &str| names.resolve_choice(name.to_string(), &tools);
 
         assert_eq!(resolve("lookup").unwrap(), "lookup");
@@ -815,7 +872,7 @@ mod tests {
             {"type": "function", "name": "jira_search", "defer_loading": true},
             namespace("catalog", &["tool_search"]),
         ]));
-        let (shown, names) = ResponsesToolNames::convert(&tools).expect("convert tools");
+        let (shown, names) = ResponsesToolNames::convert(&tools);
 
         expect![[r#"
             [
@@ -871,7 +928,7 @@ mod tests {
             "description": "Find tools",
             "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
         }]));
-        let (shown, _) = ResponsesToolNames::convert(&own).expect("convert tools");
+        let (shown, _) = ResponsesToolNames::convert(&own);
         assert_eq!(shown[0].description.as_deref(), Some("Find tools"));
         assert_eq!(
             shown[0].parameters,
@@ -881,8 +938,7 @@ mod tests {
         // Without a `tool_search` tool, a function of that name is ordinary.
         let (_, names) = ResponsesToolNames::convert(&request_tools(
             json!([{"type": "function", "name": "tool_search"}]),
-        ))
-        .expect("convert tools");
+        ));
         assert!(!names.is_tool_search("tool_search"));
     }
 
@@ -906,7 +962,7 @@ mod tests {
     #[test]
     fn loaded_custom_tools_preserve_declared_functions() {
         let declared = request_tools(json!([{"type": "function", "name": "lookup"}]));
-        let (shown, mut names) = ResponsesToolNames::convert(&declared).unwrap();
+        let (shown, mut names) = ResponsesToolNames::convert(&declared);
         names
             .load(
                 &request_tools(json!([
@@ -925,8 +981,7 @@ mod tests {
     #[test]
     fn loaded_namespaced_functions_report_their_namespace() {
         let declared = request_tools(json!([{"type": "function", "name": "gh__open_pr"}]));
-        let (declared_shown, mut names) =
-            ResponsesToolNames::convert(&declared).expect("convert tools");
+        let (declared_shown, mut names) = ResponsesToolNames::convert(&declared);
         let loaded = names
             .load(
                 &request_tools(json!([

@@ -896,7 +896,7 @@ mod tests {
             }
         ]))
         .unwrap();
-        let (_, tool_names) = ResponsesToolNames::convert(&tools).expect("convert tools");
+        let (_, tool_names) = ResponsesToolNames::convert(&tools);
         let mut streamer = OutputItemStreamer::new(true, tool_names);
         let mut events = Vec::new();
         for (index, (name, chunks)) in calls.iter().enumerate() {

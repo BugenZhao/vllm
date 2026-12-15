@@ -1684,7 +1684,7 @@ async fn responses_custom_tool_renders_as_its_function() {
                 "properties": {
                     "input": {
                         "type": "string",
-                        "description": "The freeform text payload for this tool."
+                        "description": "The text payload for this tool."
                     }
                 },
                 "required": ["input"],
@@ -1734,11 +1734,7 @@ async fn responses_custom_tool_renders_as_its_function() {
 
     assert_eq!(engine_inputs[0], engine_inputs[1]);
     let prompt = fake_chat_tokenizer().decode(&engine_inputs[0].0, false).unwrap();
-    for text in [
-        "The freeform text payload for this tool.",
-        "End Patch",
-        "Done.",
-    ] {
+    for text in ["The text payload for this tool.", "End Patch", "Done."] {
         assert!(prompt.contains(text), "{text}: {prompt}");
     }
     let json = &responses[0];
@@ -1754,34 +1750,62 @@ async fn responses_custom_tool_renders_as_its_function() {
     );
 }
 
+/// Like Python, a grammar-format custom tool is accepted and its grammar is
+/// described to the model in the function's description.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn responses_custom_tool_rejects_grammar_format() {
-    let (app, _engine_task) = test_app_with_engine_handle().await;
+async fn responses_custom_tool_with_a_grammar_describes_it_to_the_model() {
+    let tool = json!({
+        "type": "custom",
+        "name": "sql",
+        "description": "Query the database.",
+        "format": {"type": "grammar", "syntax": "lark", "definition": "start: \"SELECT\""}
+    });
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let renderer = Arc::new(vllm_chat::KimiK3ChatRenderer::new(
+        Arc::new(fake_chat_tokenizer()),
+        Default::default(),
+        vllm_chat::KimiK3Variant::K3,
+    ));
+    let (app, engine_task) = test_app_with_backend_and_engine_request_check(
+        Arc::new(FakeChatBackend {
+            chat_renderer: Some(renderer),
+            ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+        }),
+        {
+            let seen = Arc::clone(&seen);
+            move |request| {
+                *seen.lock().unwrap() =
+                    Some(decode_prompt_token_ids(request).expect("prompt token IDs"));
+            }
+        },
+    )
+    .await;
     let response = responses_call(
         &app,
         json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
-            "input": "Query the database.",
-            "tools": [{
-                "type": "custom",
-                "name": "sql",
-                "format": {"type": "grammar", "syntax": "lark", "definition": "start: \"x\""}
-            }]
+            "input": "Count the users.",
+            "tools": [tool.clone()]
         }),
     )
     .await;
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    assert_eq!(json["error"]["param"], "tools", "{json}");
-    assert_eq!(
-        json["error"]["message"],
-        "Custom tools with a grammar format are not supported; only free-form text custom \
-         tools are accepted.",
-        "{json}"
-    );
+    assert_eq!(status, StatusCode::OK, "{json}");
+    engine_task.await.expect("mock engine task");
+
+    assert_eq!(json["tools"], json!([tool]), "{json}");
+    let prompt = seen.lock().unwrap().take().expect("engine request");
+    let prompt = fake_chat_tokenizer().decode(&prompt, false).unwrap();
+    for text in [
+        "Query the database.",
+        "must match this lark grammar",
+        "start: \\\"SELECT\\\"",
+    ] {
+        assert!(prompt.contains(text), "{text}: {prompt}");
+    }
 }
 
 /// The model calls a custom tool through its function, with the input as a

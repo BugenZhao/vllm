@@ -152,7 +152,7 @@ pub(crate) fn prepare_responses_request(
     let response_model = lora_resolution.response_model();
 
     hoist_additional_tools(&mut input, &mut tools);
-    let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools)?;
+    let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools);
     let ConvertedInput {
         messages,
         continue_final,

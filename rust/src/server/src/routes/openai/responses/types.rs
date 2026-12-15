@@ -272,8 +272,6 @@ pub struct CustomTool {
     pub description: Option<String>,
     #[serde(default)]
     pub format: Option<CustomToolFormat>,
-    /// Only echoed: like Python, the function the model sees does not carry
-    /// it.
     #[serde(default)]
     pub defer_loading: Option<bool>,
 }
@@ -284,8 +282,34 @@ pub struct CustomTool {
 pub enum CustomToolFormat {
     /// Unconstrained text.
     Text,
-    /// Text constrained by a grammar. Rejected, as in Python.
-    Grammar(serde_json::Map<String, Value>),
+    /// Text that should match a grammar. Like Python, the grammar is only
+    /// described to the model; the output is not constrained by it.
+    Grammar(CustomToolGrammar),
+}
+
+/// The grammar of a [`CustomToolFormat::Grammar`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomToolGrammar {
+    pub syntax: CustomToolGrammarSyntax,
+    pub definition: String,
+}
+
+/// The syntax of a [`CustomToolGrammar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomToolGrammarSyntax {
+    Lark,
+    Regex,
+}
+
+impl CustomToolGrammarSyntax {
+    /// The wire name, as the model is told it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lark => "lark",
+            Self::Regex => "regex",
+        }
+    }
 }
 
 /// Responses API `namespace` tool.
