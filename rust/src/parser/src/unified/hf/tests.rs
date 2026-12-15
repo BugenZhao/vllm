@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vllm_tokenizer::test_utils::TestTokenizer;
-use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer as _};
+use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan, Tokenizer as _};
 
 use super::{HfUnifiedParser, ResponseTemplate};
 use crate::tool::Tool;
@@ -717,7 +717,7 @@ fn stripped_reasoning_whitespace_keeps_its_tokens() {
             text: c.to_string(),
             attributions: [TokenAttribution {
                 token_id: u32::try_from(index).unwrap(),
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..c.len_utf8() as u32),
             }]
             .into_iter()
             .collect(),
@@ -731,13 +731,94 @@ fn stripped_reasoning_whitespace_keeps_its_tokens() {
             .iter()
             .fold((String::new(), 0), |(text, tokens), event| match event {
                 UnifiedParserEvent::Reasoning(piece) => {
-                    (text + &piece.text, tokens + piece.attributions.len())
+                    (text + &piece.text, tokens + piece.token_count())
                 }
                 _ => (text, tokens),
             });
     assert_eq!(reasoning, "plan");
     // Every character between the markers is a reasoning token, stripped or not.
     assert_eq!(tokens, " \n plan \n".chars().count());
+}
+
+/// Whitespace stripped from inside one token (`" Hello"` is a single token in
+/// Qwen3 and Gemma 4) keeps the token counted once, whether the start or a
+/// continuation is dropped, and the visible rest of the token continues it.
+#[test]
+fn whitespace_stripped_inside_a_token_keeps_one_count() {
+    let template = compile(gemma4_template());
+    let mut parser = HfUnifiedParser::new(template, &[], tokenizer());
+    parser.initialize(&[]).unwrap();
+    let mut output = UnifiedParserOutput::default();
+    let pieces = [
+        ("<|channel>thought\n", 1),
+        (" plan \n", 2),
+        ("<channel|>", 3),
+        (" Hello", 4),
+    ];
+    for (text, token_id) in pieces {
+        let piece = DecodedText {
+            text: text.to_string(),
+            attributions: [TokenAttribution {
+                token_id,
+                span: TokenSpan::Start(0..text.len() as u32),
+            }]
+            .into_iter()
+            .collect(),
+        };
+        parser.parse_into(piece, &mut output).unwrap();
+    }
+    output.append(parser.finish().unwrap());
+
+    let reasoning = output
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            UnifiedParserEvent::Reasoning(piece) => Some(piece),
+            _ => None,
+        })
+        .fold(DecodedText::default(), |mut all, piece| {
+            all.append(piece.clone());
+            all
+        });
+    assert_eq!(reasoning.text, "plan");
+    assert_eq!(reasoning.token_count(), 1);
+    expect_test::expect![[r#"
+        [
+            Reasoning(
+                DecodedText {
+                    text: "plan",
+                    attributions: [
+                        TokenAttribution {
+                            token_id: 2,
+                            span: ZeroWidth(
+                                0,
+                            ),
+                        },
+                        TokenAttribution {
+                            token_id: 2,
+                            span: Continuation(
+                                0..4,
+                            ),
+                        },
+                    ],
+                },
+            ),
+            Text(
+                DecodedText {
+                    text: "Hello",
+                    attributions: [
+                        TokenAttribution {
+                            token_id: 4,
+                            span: Continuation(
+                                0..5,
+                            ),
+                        },
+                    ],
+                },
+            ),
+        ]
+    "#]]
+    .assert_debug_eq(&output.events);
 }
 
 #[test]

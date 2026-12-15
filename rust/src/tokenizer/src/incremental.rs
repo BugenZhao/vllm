@@ -6,7 +6,7 @@ use crate::{Result, Tokenizer};
 mod attribution;
 
 use attribution::AttributedTextBuffer;
-pub use attribution::{DecodedText, TokenAnchor, TokenAttribution};
+pub use attribution::{DecodedText, TokenAttribution, TokenSpan};
 
 /// Stateful incremental decoder that emits text chunks one token at a time.
 pub trait IncrementalDecoder: Send {
@@ -81,11 +81,11 @@ const SAFE_SUFFIX_MAX: usize = 6;
 const MAX_PARTIAL_CHAR_TOKENS: usize = 3;
 
 impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
-    /// Decide whether `token_id` can be anchored at its own first byte inside
+    /// Decide whether `token_id` can be attributed its own span starting inside
     /// `new_chunk`, separately from the older tokens still pending.
     ///
     /// Pending tokens (an incomplete UTF-8 sequence, or text still empty in
-    /// context) normally share one anchor with the token that completes them,
+    /// context) normally share one span with the token that completes them,
     /// because the tokenizer only defines their joint decode. That sharing is
     /// wrong when the new token does *not* merge with them, e.g. a stray
     /// incomplete byte followed by a special token or plain ASCII: the joint
@@ -95,7 +95,7 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
     /// nothing is pending, or when the isolated decode is not provably
     /// consistent with the joint one. `pending` is the joint decode kept from the
     /// push that left tokens pending. Decoded text is never changed by this;
-    /// only anchor placement is.
+    /// only span placement is.
     fn pending_group_split(
         &self,
         pending: Option<&str>,
@@ -107,8 +107,8 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
         };
         let prefix_len = self.prefix.len();
         let pending_chunk = &pending[pending.floor_char_boundary(prefix_len)..];
-        // Empty pending text: today's shared anchor is already this token's first
-        // byte. Not a prefix: the new token completed the pending character.
+        // Empty pending text: the shared span already starts at this token's
+        // first byte. Not a prefix: the new token completed the pending character.
         if pending_chunk.is_empty() || !new_chunk.starts_with(pending_chunk) {
             return Ok(None);
         }

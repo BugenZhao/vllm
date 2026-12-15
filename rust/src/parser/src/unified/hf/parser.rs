@@ -24,7 +24,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use thiserror_ext::AsReport as _;
-use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution};
+use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAttribution, TokenSpan};
 
 use super::pcre::MatchError;
 use super::template::{
@@ -577,18 +577,19 @@ fn push_text(output: &mut UnifiedParserOutput, role: TextRole, piece: DecodedTex
 }
 
 /// Keep the tokens of stripped reasoning whitespace in the reasoning count.
+///
+/// A continuation is not converted: the token is counted where it starts, in
+/// the visible text or as another dropped record.
 fn push_dropped_reasoning(output: &mut UnifiedParserOutput, dropped: DecodedText) {
-    if dropped.attributions.is_empty() {
-        return;
-    }
     output.push_reasoning(DecodedText {
         text: String::new(),
         attributions: dropped
             .attributions
             .into_iter()
+            .filter(|attribution| attribution.span.is_countable())
             .map(|attribution| TokenAttribution {
                 token_id: attribution.token_id,
-                anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
+                span: TokenSpan::ZeroWidth(0),
             })
             .collect(),
     });

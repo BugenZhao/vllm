@@ -575,7 +575,7 @@ mod tests {
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
     use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
-    use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+    use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan};
     use winnow::combinator::{eof, terminated};
     use winnow::error::ErrMode;
     use winnow::prelude::*;
@@ -1322,7 +1322,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..text.len() as u32),
             }]
             .into_iter()
             .collect(),
@@ -1333,7 +1333,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id,
-                anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
+                span: TokenSpan::ZeroWidth(0),
             }]
             .into_iter()
             .collect(),

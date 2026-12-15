@@ -126,7 +126,7 @@ pub fn decode_ids(tokenizer: &dyn Tokenizer, ids: &[u32]) -> DecodedText {
 ///
 /// The concatenated chunks are encoded with the added tokens of `tokenizer`
 /// and decoded once, then split at the chunk boundaries, so a marker split
-/// across chunks keeps its token anchor.
+/// across chunks keeps its token start.
 ///
 /// Panics if there are any parsing errors along the way.
 #[cfg(test)]

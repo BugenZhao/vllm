@@ -136,7 +136,7 @@ impl UnifiedParserState {
                     // By construction this counts exactly the tokens emitted to
                     // the client as reasoning, so the parser-failure fallback
                     // needs no special handling.
-                    self.reasoning_tokens += piece.attributions.len();
+                    self.reasoning_tokens += piece.token_count();
                     push_piece_delta(events, AssistantBlockKind::Reasoning, piece);
                 }
                 UnifiedParserEvent::ToolCall(item) => {
@@ -226,10 +226,11 @@ fn push_piece_delta(
     if piece.text.is_empty() {
         return;
     }
+    let token_count = piece.token_count();
     events.push(AssistantEvent::TextDelta {
         kind,
         delta: piece.text,
-        token_count: Some(piece.attributions.len()),
+        token_count: Some(token_count),
     });
 }
 
@@ -322,7 +323,7 @@ mod tests {
     use vllm_parser::unified::{Gemma4UnifiedParser, UnifiedParserError, UnifiedParserOutput};
     use vllm_text::{DecodedText, DecodedTextEvent};
     use vllm_tokenizer::test_utils::TestTokenizer;
-    use vllm_tokenizer::{TokenAnchor, TokenAttribution};
+    use vllm_tokenizer::{TokenAttribution, TokenSpan};
 
     use super::unified_event_stream;
     use crate::event::{AssistantBlockKind, ChatTokenUsage};
@@ -469,7 +470,7 @@ mod tests {
         let attributions = (0..tokens)
             .map(|token_id| TokenAttribution {
                 token_id,
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..delta.len() as u32),
             })
             .collect();
         let mut output = UnifiedParserOutput::default();
@@ -871,6 +872,38 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A reasoning token whose text arrives in two deltas counts once: in the
+    /// delta holding its first byte, and in the total.
+    #[tokio::test]
+    async fn unified_stream_counts_a_split_reasoning_token_once() {
+        let fragment = |delta: &str, span: TokenSpan| {
+            let mut output = UnifiedParserOutput::default();
+            output.push_reasoning(DecodedText {
+                text: delta.to_string(),
+                attributions: [TokenAttribution { token_id: 7, span }].into_iter().collect(),
+            });
+            output
+        };
+        let events = collect(
+            ScriptedParser::new([
+                ScriptedStep::Output(fragment("pla", TokenSpan::Start(0..3))),
+                ScriptedStep::Output(fragment("n", TokenSpan::Continuation(0..1))),
+            ]),
+            vec![decoded_delta("a"), finished_delta("b")],
+        )
+        .await;
+
+        let counts = events
+            .iter()
+            .filter_map(|event| match event {
+                AssistantEvent::TextDelta { token_count, .. } => Some(*token_count),
+                AssistantEvent::Done { usage, .. } => Some(Some(usage.reasoning_tokens)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(counts, [Some(1), Some(0), Some(1)]);
     }
 
     #[tokio::test]

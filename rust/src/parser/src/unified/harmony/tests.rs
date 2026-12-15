@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use expect_test::{Expect, expect};
 use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
-use vllm_tokenizer::{DecodedText, Tokenizer as _};
+use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan, Tokenizer as _};
 
 use super::{CALL, CHANNEL, CONSTRAIN, END, HarmonyUnifiedParser, MESSAGE, RETURN, START};
 use crate::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
@@ -45,7 +45,7 @@ impl Parsed {
                 UnifiedParserEvent::Text(text) => parsed.content.push_str(&text.text),
                 UnifiedParserEvent::Reasoning(piece) => {
                     parsed.reasoning.push_str(&piece.text);
-                    parsed.reasoning_tokens += piece.attributions.len();
+                    parsed.reasoning_tokens += piece.token_count();
                 }
                 UnifiedParserEvent::ToolCall(delta) => match &delta.name {
                     Some(name) => {
@@ -320,15 +320,15 @@ fn harmony_reasoning_tokens_of_a_call_follow_its_last_delta() {
                     attributions: [
                         TokenAttribution {
                             token_id: 123,
-                            anchor: ZeroWidth {
-                                byte_offset: 0,
-                            },
+                            span: ZeroWidth(
+                                0,
+                            ),
                         },
                         TokenAttribution {
                             token_id: 125,
-                            anchor: ZeroWidth {
-                                byte_offset: 0,
-                            },
+                            span: ZeroWidth(
+                                0,
+                            ),
                         },
                     ],
                 },
@@ -336,6 +336,35 @@ fn harmony_reasoning_tokens_of_a_call_follow_its_last_delta() {
         ]
     "#]]
     .assert_debug_eq(&output.events);
+}
+
+/// A call body token whose text is delivered in two chunks counts once.
+#[test]
+fn harmony_call_token_split_across_chunks_counts_once() {
+    let wire = message("<|channel|>commentary to=functions.f json", "{}", CALL);
+    let mut full = decode_chunks(&tokenizer(), &[&wire]).remove(0);
+    // Make `{}` one token, then split its text between two chunks.
+    let body = u32::try_from(wire.find("{}").unwrap()).unwrap();
+    full.attributions.retain(|attribution| {
+        !matches!(&attribution.span, TokenSpan::Start(range) if (body..body + 2).contains(&range.start))
+    });
+    let at = full.attributions.partition_point(
+        |attribution| matches!(&attribution.span, TokenSpan::Start(range) if range.start < body),
+    );
+    full.attributions.insert(
+        at,
+        TokenAttribution {
+            token_id: 900,
+            span: TokenSpan::Start(body..body + 2),
+        },
+    );
+    let first = full.drain_prefix(body as usize + 1);
+
+    let output = parse_pieces(&mut test_parser(), vec![first, full]);
+
+    let parsed = Parsed::of(&output);
+    assert_eq!(parsed.calls, [(0, "f".to_string(), "{}".to_string())]);
+    assert_eq!(parsed.reasoning_tokens, 1);
 }
 
 #[test]

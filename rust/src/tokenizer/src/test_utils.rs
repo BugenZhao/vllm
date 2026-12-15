@@ -297,8 +297,8 @@ impl Tokenizer for TestTokenizer {
 /// The concatenation is encoded with `tokenizer`'s configured tokens (so a
 /// marker spelled in full is its dedicated token) and run through the
 /// incremental decoder once, so every chunk carries the attributions of the
-/// tokens that produced it, and a token split across chunks keeps its anchor in
-/// the chunk holding its first byte.
+/// tokens that produced it, and a token split across chunks starts in the chunk
+/// holding its first byte and continues in the next.
 pub fn decode_chunks(tokenizer: &dyn Tokenizer, chunks: &[&str]) -> Vec<DecodedText> {
     let mut rest = decode_ids(
         tokenizer,

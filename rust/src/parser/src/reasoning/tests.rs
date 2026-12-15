@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
-use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer as _};
+use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan, Tokenizer as _};
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::{Format, TokenValue};
 
@@ -59,7 +59,7 @@ pub(crate) fn fake_tokenizer() -> TestTokenizer {
 
 /// Decode `chunks` with [`fake_tokenizer`] as the frontend streams them:
 /// delimiters spelled in full are their dedicated tokens, and a delimiter split
-/// across chunks keeps its token anchor.
+/// across chunks keeps its token attribution.
 pub(crate) fn decode<const N: usize>(chunks: [&str; N]) -> [DecodedText; N] {
     decode_chunks(&fake_tokenizer(), &chunks).try_into().unwrap()
 }
@@ -149,7 +149,7 @@ fn delimited_zero_width_only_piece_is_attributed_to_current_state() {
         text: String::new(),
         attributions: [TokenAttribution {
             token_id: 42,
-            anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
+            span: TokenSpan::ZeroWidth(0),
         }]
         .into_iter()
         .collect(),
@@ -507,7 +507,7 @@ fn delimited_ordinary_partial_end_delimiter_streams_immediately() {
 
 /// Build one chunk per piece, each carrying a single token attributed to it.
 ///
-/// A `Some(text)` piece produces one token visibly anchored at the piece start;
+/// A `Some(text)` piece produces one token spanning the whole piece;
 /// a `None` piece produces one zero-width token. A piece spelling a delimiter
 /// of [`fake_tokenizer`] carries that delimiter's token ID; every other token
 /// ID is the 1-based position in the script.
@@ -524,7 +524,7 @@ pub(crate) fn attributed_chunks(pieces: &[Option<&str>]) -> Vec<DecodedText> {
                     text: (*text).to_string(),
                     attributions: [TokenAttribution {
                         token_id,
-                        anchor: TokenAnchor::Visible { byte_offset: 0 },
+                        span: TokenSpan::Start(0..text.len() as u32),
                     }]
                     .into_iter()
                     .collect(),
@@ -533,7 +533,7 @@ pub(crate) fn attributed_chunks(pieces: &[Option<&str>]) -> Vec<DecodedText> {
                     text: String::new(),
                     attributions: [TokenAttribution {
                         token_id,
-                        anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
+                        span: TokenSpan::ZeroWidth(0),
                     }]
                     .into_iter()
                     .collect(),

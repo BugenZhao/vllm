@@ -6,7 +6,7 @@ use std::sync::Arc;
 use expect_test::{Expect, expect};
 use serde_json::{Value, json};
 use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
-use vllm_tokenizer::{DecodedText, TokenAnchor, Tokenizer as _};
+use vllm_tokenizer::{DecodedText, TokenSpan, Tokenizer as _};
 use xgrammar_structural_tag::ToolChoice;
 use xgrammar_structural_tag::format::Format;
 use xgrammar_structural_tag::tool::AllowedToolsMode;
@@ -86,10 +86,9 @@ fn token_deltas(ids: &[u32], step: usize) -> Vec<DecodedText> {
     let starts = rest
         .attributions
         .iter()
-        .map(|attribution| match attribution.anchor {
-            TokenAnchor::Visible { byte_offset } | TokenAnchor::ZeroWidth { byte_offset } => {
-                byte_offset as usize
-            }
+        .map(|attribution| match &attribution.span {
+            TokenSpan::Start(range) | TokenSpan::Continuation(range) => range.start as usize,
+            TokenSpan::ZeroWidth(offset) => *offset as usize,
         })
         .collect::<Vec<_>>();
     let mut deltas = Vec::new();

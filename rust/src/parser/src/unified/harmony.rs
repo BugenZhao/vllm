@@ -57,7 +57,7 @@
 
 mod grammar;
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer};
+use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAttribution, TokenSpan, Tokenizer};
 use winnow::combinator::{alt, seq};
 use winnow::error::ModalResult;
 use winnow::prelude::*;
@@ -461,13 +461,18 @@ impl UnifiedParser for HarmonyUnifiedParser {
 /// counts, and return the text of `piece`.
 fn count_tokens(reasoning_tokens: &mut Option<DecodedText>, piece: DecodedText) -> String {
     if let Some(tokens) = reasoning_tokens {
-        // Zero-width tokens count without adding reasoning text.
-        tokens.attributions.extend(piece.attributions.into_iter().map(|attribution| {
-            TokenAttribution {
-                anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
-                ..attribution
-            }
-        }));
+        // Zero-width tokens count without adding reasoning text. A continuation
+        // is not converted: the token is counted where it starts.
+        tokens.attributions.extend(
+            piece
+                .attributions
+                .into_iter()
+                .filter(|attribution| attribution.span.is_countable())
+                .map(|attribution| TokenAttribution {
+                    span: TokenSpan::ZeroWidth(0),
+                    ..attribution
+                }),
+        );
     }
     piece.text
 }

@@ -509,7 +509,7 @@ mod tests {
     use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
     use vllm_llm::GenerateOutput;
     use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
-    use vllm_tokenizer::{TokenAnchor, TokenAttribution};
+    use vllm_tokenizer::{TokenAttribution, TokenSpan};
 
     use super::*;
     use crate::output::TextOutputStreamExt as _;
@@ -613,10 +613,10 @@ mod tests {
         }
     }
 
-    fn visible(token_id: u32, byte_offset: u32) -> TokenAttribution {
+    fn start(token_id: u32, span: std::ops::Range<u32>) -> TokenAttribution {
         TokenAttribution {
             token_id,
-            anchor: TokenAnchor::Visible { byte_offset },
+            span: TokenSpan::Start(span),
         }
     }
 
@@ -704,7 +704,7 @@ mod tests {
                     text_delta("", [], vec![0xe4], None),
                     text_delta(
                         "你",
-                        [visible(0xe4, 0), visible(0xbd, 0), visible(0xa0, 0)],
+                        [start(0xe4, 0..3), start(0xbd, 0..3), start(0xa0, 0..3)],
                         vec![0xbd, 0xa0],
                         Some(Finished {
                             usage: TokenUsage {
@@ -750,7 +750,7 @@ mod tests {
                     },
                     text_delta(
                         "a",
-                        [visible(b'a' as u32, 0)],
+                        [start(b'a' as u32, 0..1)],
                         ascii_tokens("a!"),
                         Some(Finished {
                             usage: TokenUsage {

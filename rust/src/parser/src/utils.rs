@@ -73,7 +73,7 @@ pub(crate) enum Scan {
 /// Scan for the earliest of `markers` at or after `from`.
 ///
 /// Candidates come from the stream ([`MarkerStream::next_candidate`]): text
-/// occurrences for plain markers, visible anchors for markers guarded by a
+/// occurrences for plain markers, token starts for markers guarded by a
 /// marker token. Each candidate is decided by probing the marker's own parser
 /// on a cloned cursor, so the scanner and the consuming `alt` branch can never
 /// disagree; a rejected candidate (an ordinary lookalike) is skipped and the

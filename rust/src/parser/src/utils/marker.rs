@@ -28,7 +28,7 @@ use std::ops::Range;
 
 use auto_impl::auto_impl;
 use educe::Educe;
-use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution, Tokenizer};
+use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan, Tokenizer};
 use winnow::Parser;
 use winnow::error::{ContextError, ErrMode, ModalResult};
 use winnow::stream::{
@@ -105,7 +105,7 @@ pub trait MarkerStream<'i>:
 
     /// Earliest offset at or after `from` where one of `markers` may begin.
     ///
-    /// A guarded marker can only begin at a visible anchor of its first marker
+    /// A guarded marker can only begin at the start of its first marker
     /// token, so text-only input never yields one. Any other marker begins at a
     /// complete occurrence of its spelling, or at a proper prefix of it that
     /// ends the input.
@@ -163,36 +163,34 @@ impl<'i, M: Debug> MarkerStream<'i> for Attributed<'i, M> {
     }
 }
 
-fn anchor_offset(anchor: TokenAnchor) -> usize {
-    match anchor {
-        TokenAnchor::Visible { byte_offset } | TokenAnchor::ZeroWidth { byte_offset } => {
-            byte_offset as usize
-        }
+/// Byte offset where `span` begins in its piece.
+fn span_offset(span: &TokenSpan) -> usize {
+    match span {
+        TokenSpan::Start(range) | TokenSpan::Continuation(range) => range.start as usize,
+        TokenSpan::ZeroWidth(offset) => *offset as usize,
     }
 }
 
-/// Visible anchors within `range`, as `(byte_offset, token_id)`, in generation
-/// order.
+/// Starts of visible tokens within `range`, as `(byte_offset, token_id)`, in
+/// generation order. Only a token's first byte can begin a token-guarded
+/// marker, so continuations and zero-width records are skipped.
 fn visible_in(
     anchors: &[TokenAttribution],
     range: Range<usize>,
 ) -> impl Iterator<Item = (usize, u32)> + '_ {
-    let first =
-        anchors.partition_point(|attribution| anchor_offset(attribution.anchor) < range.start);
+    let first = anchors.partition_point(|attribution| span_offset(&attribution.span) < range.start);
     anchors[first..]
         .iter()
-        .take_while(move |attribution| anchor_offset(attribution.anchor) < range.end)
-        .filter_map(|attribution| match attribution.anchor {
-            TokenAnchor::Visible { byte_offset } => {
-                Some((byte_offset as usize, attribution.token_id))
-            }
-            TokenAnchor::ZeroWidth { .. } => None,
+        .take_while(move |attribution| span_offset(&attribution.span) < range.end)
+        .filter_map(|attribution| match &attribution.span {
+            TokenSpan::Start(span) => Some((span.start as usize, attribution.token_id)),
+            TokenSpan::Continuation(_) | TokenSpan::ZeroWidth(_) => None,
         })
 }
 
 /// Return whether `range` is exactly the visible span of the single token
-/// `token_id`: one visible anchor at `range.start` with that ID and no other
-/// visible anchor inside. Zero-width records are ignored.
+/// `token_id`: one token starting at `range.start` with that ID and no other
+/// token starting inside. Continuations and zero-width records are ignored.
 ///
 /// Marker tokens never merge with neighbouring text, so this is the identity
 /// test for a marker token's spelling. Anchors beyond the available input do
@@ -411,7 +409,7 @@ impl<'m> MarkerRef<'m> {
     /// when those bytes do not come from the expected token the parser
     /// backtracks at once instead of asking for more input, so an ordinary
     /// partial lookalike streams as content immediately. A genuine marker token
-    /// split by output holdback still reports incomplete, because its anchor
+    /// split by output holdback still reports incomplete, because its start
     /// arrived with its first byte. Nothing is consumed on failure.
     pub fn parse_next<'i, I: MarkerStream<'i>>(self, input: &mut I) -> ModalResult<&'i str> {
         let start = input.offset();
@@ -435,7 +433,7 @@ impl<'i, I: MarkerStream<'i>> Parser<I, &'i str, ErrMode<ContextError>> for &Mar
 
 #[cfg(test)]
 mod tests {
-    use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+    use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan};
     use winnow::Parser;
     use winnow::error::ErrMode;
     use winnow::stream::{Partial, Stream};
@@ -448,18 +446,17 @@ mod tests {
     const CLOSE_ID: u32 = 256;
     const SEP_ID: u32 = 258;
 
-    /// Build attributed text from `(piece, token_id)` pairs, one visible anchor
-    /// at the first byte of each piece.
+    /// Build attributed text from `(piece, token_id)` pairs, one token
+    /// spanning each piece.
     fn pieces(pieces: &[(&str, u32)]) -> DecodedText {
         let mut decoded = DecodedText::default();
         for &(piece, token_id) in pieces {
+            let start = decoded.text.len() as u32;
+            decoded.text.push_str(piece);
             decoded.attributions.push(TokenAttribution {
                 token_id,
-                anchor: TokenAnchor::Visible {
-                    byte_offset: decoded.text.len() as u32,
-                },
+                span: TokenSpan::Start(start..decoded.text.len() as u32),
             });
-            decoded.text.push_str(piece);
         }
         decoded
     }
@@ -525,7 +522,7 @@ mod tests {
 
     #[test]
     fn token_marker_reports_incomplete_for_split_genuine_spelling() {
-        // Output holdback delivered only the first bytes; the anchor came with them.
+        // Output holdback delivered only the first bytes; the start came with them.
         let buffer = pieces(&[("<|clo", CLOSE_ID)]);
         let mut input = attributed(&buffer);
 
@@ -549,11 +546,45 @@ mod tests {
         let mut buffer = pieces(&[("<|close|>", CLOSE_ID)]);
         buffer.attributions.push(TokenAttribution {
             token_id: 7,
-            anchor: TokenAnchor::ZeroWidth { byte_offset: 3 },
+            span: TokenSpan::ZeroWidth(3),
         });
         let mut input = attributed(&buffer);
 
         (&close()).parse_next(&mut input).unwrap();
+    }
+
+    #[test]
+    fn token_marker_accepts_split_and_reassembled_token() {
+        let whole = pieces(&[("<|close|>", CLOSE_ID), ("x", 1)]);
+        let mut rest = whole.clone();
+        let mut buffer = rest.drain_prefix(4);
+        buffer.append(rest);
+        assert_ne!(
+            buffer, whole,
+            "the token now has a start and a continuation"
+        );
+        let mut input = attributed(&buffer);
+
+        (&close()).parse_next(&mut input).unwrap();
+        assert_eq!(input.remaining(), "x");
+    }
+
+    #[test]
+    fn token_marker_rejects_continuation_without_its_start() {
+        let buffer = DecodedText {
+            text: "<|close|>".to_string(),
+            attributions: [TokenAttribution {
+                token_id: CLOSE_ID,
+                span: TokenSpan::Continuation(0..9),
+            }]
+            .into_iter()
+            .collect(),
+        };
+        let mut input = attributed(&buffer);
+
+        let error = (&close()).parse_next(&mut input).unwrap_err();
+
+        assert!(matches!(error, ErrMode::Backtrack(_)));
     }
 
     #[test]

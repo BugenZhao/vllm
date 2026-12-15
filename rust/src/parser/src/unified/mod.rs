@@ -119,7 +119,7 @@ impl UnifiedParserOutput {
 
 #[cfg(test)]
 mod tests {
-    use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+    use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan};
 
     use super::{UnifiedParserEvent, UnifiedParserOutput};
     use crate::tool::ToolCallDelta;
@@ -187,7 +187,7 @@ mod tests {
             text: "think".to_string(),
             attributions: [TokenAttribution {
                 token_id: 1,
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..5),
             }]
             .into_iter()
             .collect(),
@@ -196,7 +196,7 @@ mod tests {
             text: "ing".to_string(),
             attributions: [TokenAttribution {
                 token_id: 2,
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..3),
             }]
             .into_iter()
             .collect(),
@@ -206,7 +206,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id: 3,
-                anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
+                span: TokenSpan::ZeroWidth(0),
             }]
             .into_iter()
             .collect(),
@@ -219,15 +219,15 @@ mod tests {
                 attributions: [
                     TokenAttribution {
                         token_id: 1,
-                        anchor: TokenAnchor::Visible { byte_offset: 0 },
+                        span: TokenSpan::Start(0..5),
                     },
                     TokenAttribution {
                         token_id: 2,
-                        anchor: TokenAnchor::Visible { byte_offset: 5 },
+                        span: TokenSpan::Start(5..8),
                     },
                     TokenAttribution {
                         token_id: 3,
-                        anchor: TokenAnchor::ZeroWidth { byte_offset: 8 },
+                        span: TokenSpan::ZeroWidth(8),
                     },
                 ]
                 .into_iter()

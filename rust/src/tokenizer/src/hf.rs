@@ -365,7 +365,7 @@ mod tests {
     use tokenizers::{AddedToken, Tokenizer as HfTokenizer};
 
     use super::{HuggingFaceTokenizer, Tokenizer};
-    use crate::{AddedTokens, TokenAnchor, TokenAttribution};
+    use crate::{AddedTokens, TokenAttribution, TokenSpan};
 
     const REGULAR_TOKEN: &str = "<|regular|>";
     const SPECIAL_TOKEN: &str = "<|special|>";
@@ -927,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_stream_anchors_undefined_ids_zero_width() {
+    fn decode_stream_attributes_undefined_ids_zero_width() {
         let wrapper = HuggingFaceTokenizer::from_fastokens_backend(tiny_byte_level_bpe());
         assert!(matches!(
             wrapper.backend,
@@ -945,19 +945,19 @@ mod tests {
             [
                 TokenAttribution {
                     token_id: 999,
-                    anchor: TokenAnchor::ZeroWidth { byte_offset: 0 }
+                    span: TokenSpan::ZeroWidth(0)
                 },
                 TokenAttribution {
                     token_id: 1,
-                    anchor: TokenAnchor::Visible { byte_offset: 0 }
+                    span: TokenSpan::Start(0..1)
                 },
                 TokenAttribution {
                     token_id: 999,
-                    anchor: TokenAnchor::ZeroWidth { byte_offset: 1 }
+                    span: TokenSpan::ZeroWidth(1)
                 },
                 TokenAttribution {
                     token_id: 2,
-                    anchor: TokenAnchor::Visible { byte_offset: 1 }
+                    span: TokenSpan::Start(1..2)
                 },
             ]
         );

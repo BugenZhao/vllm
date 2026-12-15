@@ -168,7 +168,7 @@ mod tests {
     use std::sync::Arc;
 
     use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
-    use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer};
+    use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAttribution, TokenSpan, Tokenizer};
     use xgrammar_structural_tag::ToolChoice;
     use xgrammar_structural_tag::builders::ReasoningMode;
     use xgrammar_structural_tag::format::{Format, TagBoundary};
@@ -457,7 +457,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..text.len() as u32),
             }]
             .into_iter()
             .collect(),
@@ -494,7 +494,7 @@ mod tests {
                     text: "reason".to_string(),
                     attributions: [TokenAttribution {
                         token_id: 2,
-                        anchor: TokenAnchor::Visible { byte_offset: 0 },
+                        span: TokenSpan::Start(0..6),
                     }]
                     .into_iter()
                     .collect(),

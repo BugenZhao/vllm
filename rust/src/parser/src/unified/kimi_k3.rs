@@ -994,7 +994,7 @@ mod tests {
     }
 
     /// Stream the structural encoding of the concatenated `chunks`, split at the
-    /// chunk boundaries, so a marker split across chunks keeps its token anchor.
+    /// chunk boundaries, so a marker split across chunks keeps its token start.
     fn collect_stream(parser: &mut KimiK3UnifiedParser, chunks: &[&str]) -> UnifiedParserOutput {
         let mut rest = decode_ids(&structural(&chunks.concat()));
         let mut output = UnifiedParserOutput::default();
@@ -1721,7 +1721,7 @@ mod tests {
     #[test]
     fn kimi_k3_incomplete_utf8_before_structural_close_still_closes() {
         // A stray incomplete byte right before the close marker: the decoder
-        // anchors the special token at its own spelling, so the boundary holds.
+        // gives the special token its own span, so the boundary holds.
         let mut ids = vec![0xe4];
         ids.extend(structural(&format!(
             "{THINK_CLOSE}{RESPONSE_OPEN}ok{RESPONSE_CLOSE}"

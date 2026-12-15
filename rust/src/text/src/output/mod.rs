@@ -9,7 +9,7 @@ pub use decoded::{
 pub use logprobs::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob,
 };
-pub use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+pub use vllm_tokenizer::{DecodedText, TokenAttribution, TokenSpan};
 
 mod decoded;
 mod logprobs;

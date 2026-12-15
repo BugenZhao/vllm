@@ -524,7 +524,7 @@ mod tests {
     use crate::tool::Tool;
     use crate::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
     use thiserror_ext::AsReport;
-    use vllm_tokenizer::{AddedTokens, DecodedText, TokenAnchor, TokenAttribution, Tokenizer};
+    use vllm_tokenizer::{AddedTokens, DecodedText, TokenAttribution, TokenSpan, Tokenizer};
 
     /// One token per character; `inkling2` adds Inkling2's native
     /// `<|content_xml|>` spelling.
@@ -699,7 +699,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
-                anchor: TokenAnchor::Visible { byte_offset: 0 },
+                span: TokenSpan::Start(0..text.len() as u32),
             }]
             .into_iter()
             .collect(),
