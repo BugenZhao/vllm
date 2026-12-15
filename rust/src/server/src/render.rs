@@ -56,6 +56,7 @@ pub struct RenderConfig {
     pub default_chat_template_kwargs: HashMap<String, Value>,
     pub reasoning_effort_map: HashMap<ReasoningEffort, String>,
     pub trust_request_chat_template: bool,
+    pub trust_request_mm_kwargs: bool,
     pub exclude_tools_when_tool_choice_none: bool,
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     pub max_model_len: Option<u32>,
@@ -260,7 +261,8 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
                 .map(|(effort, value)| (effort.as_str().to_owned(), value.clone()))
                 .collect(),
         )
-        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none);
+        .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
+        .with_trust_request_mm_kwargs(config.trust_request_mm_kwargs);
     Ok(Arc::new(RenderState {
         model: config.model.clone(),
         served_model_names,
@@ -367,6 +369,7 @@ mod tests {
             default_chat_template_kwargs: HashMap::new(),
             reasoning_effort_map: HashMap::new(),
             trust_request_chat_template: false,
+            trust_request_mm_kwargs: false,
             exclude_tools_when_tool_choice_none: false,
             chat_template_content_format: ChatTemplateContentFormatOption::Auto,
             max_model_len: Some(128),

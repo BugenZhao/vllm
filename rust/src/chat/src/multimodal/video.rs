@@ -67,7 +67,9 @@ impl MultimodalModelInfo {
                             .await?;
                         let clip =
                             self.media_connector.decode_video(raw.bytes, cfg, raw.source).await?;
-                        debug_assert!(key.strip_prefix("content:").is_none_or(|h| clip.hash == h));
+                        debug_assert!(
+                            super::tracker::content_hash(key).is_none_or(|h| clip.hash == h)
+                        );
                         Ok::<_, crate::error::Error>(clip)
                     },
                 ))

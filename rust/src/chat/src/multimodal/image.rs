@@ -82,7 +82,7 @@ impl MultimodalModelInfo {
             cfg.transparency,
             raw.source,
         )?;
-        debug_assert!(key.strip_prefix("content:").is_none_or(|h| frame.hash == h));
+        debug_assert!(super::tracker::content_hash(key).is_none_or(|h| frame.hash == h));
         Ok(frame)
     }
 

@@ -7339,6 +7339,163 @@ async fn render_startup_mm_processor_kwargs_control_engine_features() {
     assert_ne!(features[0]["kwargs_data"], features[1]["kwargs_data"]);
 }
 
+/// With `--trust-request-mm-kwargs`, request processor kwargs go over the
+/// startup ones in Python's order (request flat over startup scoped, request
+/// scoped over request flat) and scope the item's hash, since its uuid alone
+/// no longer names one item. Kwargs for another modality leave the image as
+/// it is.
+#[tokio::test]
+async fn render_request_mm_processor_kwargs_merge_over_startup_kwargs() {
+    let startup = serde_json::from_value(json!({
+        "min_pixels": 3136,
+        "max_pixels": 3136,
+        "images_kwargs": {"min_pixels": 12544, "max_pixels": 12544},
+    }))
+    .unwrap();
+    let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
+        qwen_multimodal_model_info_with_options(Default::default(), startup, &Default::default()),
+    ));
+    let mut app = build_render_router(Arc::new(RenderState {
+        text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None)
+            .with_trust_request_mm_kwargs(true),
+        ..test_render_state(None)
+    }));
+    let mut results = Vec::new();
+    for kwargs in [
+        json!(null),
+        json!({}),
+        json!({"min_pixels": 3136, "max_pixels": 3136}),
+        json!({
+            "min_pixels": 3136,
+            "max_pixels": 3136,
+            "images_kwargs": {"min_pixels": 12544, "max_pixels": 12544},
+        }),
+        json!({"videos_kwargs": {"min_pixels": 3136, "max_pixels": 3136}}),
+        // The effective value counts: a scoped bound shadows a flat `null`.
+        json!({
+            "max_pixels": null,
+            "images_kwargs": {"min_pixels": 3136, "max_pixels": 3136},
+        }),
+        // Equivalent Qwen-VL size controls override the startup pixel bounds.
+        json!({"size": {"shortest_edge": 3136, "longest_edge": 3136}}),
+    ] {
+        let mut request = render_image_request(TINY_PNG_DATA_URI);
+        request["mm_processor_kwargs"] = kwargs.clone();
+        let (status, result) = post_json(&mut app, "/v1/chat/completions/render", request).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let features = &result["features"];
+        results.push(format!(
+            "{kwargs} -> {} tokens, {}",
+            features["mm_placeholders"]["image"][0]["length"],
+            features["mm_hashes"]["image"][0].as_str().unwrap()
+        ));
+    }
+    // An item without a uuid has its content hash scoped the same way.
+    let mut request = render_image_request(TINY_PNG_DATA_URI);
+    request["messages"][0]["content"][0].as_object_mut().unwrap().remove("uuid");
+    request["mm_processor_kwargs"] = json!({"min_pixels": 3136, "max_pixels": 3136});
+    let (status, result) = post_json(&mut app, "/v1/chat/completions/render", request).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let hash = result["features"]["mm_hashes"]["image"][0].as_str().unwrap();
+    results.push(format!(
+        "without uuid -> {}",
+        hash.split_once('#').unwrap().1
+    ));
+    // Options that change the encoder input layout are refused for the lane,
+    // and so are zero bounds, which HF refuses too, also when a scope shadows
+    // a valid flat bound with one.
+    for kwargs in [
+        json!({"images_kwargs": {"patch_size": 16}}),
+        json!({"max_pixels": 0}),
+        json!({"max_pixels": 3136, "images_kwargs": {"max_pixels": 0}}),
+        // Without a preprocessing budget, a request may not raise the bound.
+        json!({"images_kwargs": {"max_pixels": 50176}}),
+    ] {
+        let mut request = render_image_request(TINY_PNG_DATA_URI);
+        request["mm_processor_kwargs"] = kwargs.clone();
+        let (status, result) = post_json(&mut app, "/v1/chat/completions/render", request).await;
+        results.push(format!(
+            "{kwargs} -> {status} {}",
+            result["error"]["message"]
+        ));
+    }
+    expect_test::expect![[r#"
+        null -> 16 tokens, uuid:image
+        {} -> 16 tokens, uuid:image
+        {"min_pixels":3136,"max_pixels":3136} -> 4 tokens, uuid-mm-kwargs:9169f4460a3a1dd7e1695c49b7d18eb6b33d5122acb7c71305abc42f555ebea9
+        {"min_pixels":3136,"max_pixels":3136,"images_kwargs":{"min_pixels":12544,"max_pixels":12544}} -> 16 tokens, uuid-mm-kwargs:5b84a5d315eaef0ab60c02cf469769f5d09f73438795adcfb523475958aefaa4
+        {"videos_kwargs":{"min_pixels":3136,"max_pixels":3136}} -> 16 tokens, uuid:image
+        {"max_pixels":null,"images_kwargs":{"min_pixels":3136,"max_pixels":3136}} -> 4 tokens, uuid-mm-kwargs:4d350ebb7f27adfbdb30af803ca9b503112373915614f51d5b2d8124f20d017f
+        {"size":{"shortest_edge":3136,"longest_edge":3136}} -> 4 tokens, uuid-mm-kwargs:9169f4460a3a1dd7e1695c49b7d18eb6b33d5122acb7c71305abc42f555ebea9
+        without uuid -> mm_processor_kwargs=e387b278139fdcb194d754041945efb220eecf872b33e6b23ab9d72dfe896a26
+        {"images_kwargs":{"patch_size":16}} -> 400 Bad Request "invalid mm_processor_kwargs: `patch_size` cannot be set per request for this model's image input on the Rust frontend, which honors only Qwen-VL `min_pixels`, `max_pixels` and `size.shortest_edge`/`size.longest_edge` (integers)"
+        {"max_pixels":0} -> 400 Bad Request "invalid mm_processor_kwargs: pixel bounds must be positive"
+        {"max_pixels":3136,"images_kwargs":{"max_pixels":0}} -> 400 Bad Request "invalid mm_processor_kwargs: pixel bounds must be positive"
+        {"images_kwargs":{"max_pixels":50176}} -> 400 Bad Request "invalid mm_processor_kwargs: the request's image pixel bounds (min 12544, max 50176) exceed the server's bound 12544; the Rust frontend lets a request lower the bounds only""#]].assert_eq(&results.join("\n"));
+}
+
+/// Without `--trust-request-mm-kwargs`, non-empty request kwargs are refused
+/// with Python's 400, media or not, `mm_processor_kwargs` first; empty ones
+/// are accepted. Trusted, the kwargs the Rust frontend cannot apply are
+/// refused too.
+#[tokio::test]
+async fn render_request_mm_kwargs_need_trust() {
+    let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
+        qwen_multimodal_model_info(),
+    ));
+    let mut results = Vec::new();
+    for trust in [false, true] {
+        let mut app = build_render_router(Arc::new(RenderState {
+            text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+            chat: ChatRequestProcessor::new(backend.clone(), Some(ModelDtype::BFloat16), None)
+                .with_trust_request_mm_kwargs(trust),
+            ..test_render_state(None)
+        }));
+        for kwargs in [
+            json!({"mm_processor_kwargs": {}, "media_io_kwargs": {}}),
+            json!({"mm_processor_kwargs": {"max_pixels": 3136}}),
+            json!({"media_io_kwargs": {"video": {"num_frames": 4}}}),
+            json!({"media_io_kwargs": {"image": {}}}),
+            json!({"mm_processor_kwargs": {"max_pixels": 3136}, "media_io_kwargs": {"image": {}}}),
+            json!({"mm_processor_kwargs": {"text_kwargs": {"padding": true}}}),
+            json!({"mm_processor_kwargs": {"images_kwargs": 1}}),
+        ] {
+            let mut request = json!({
+                "model": "render-model",
+                "messages": [{"role": "user", "content": "hello"}],
+            });
+            request.as_object_mut().unwrap().extend(kwargs.as_object().unwrap().clone());
+            let (status, result) =
+                post_json(&mut app, "/v1/chat/completions/render", request).await;
+            let outcome = match status {
+                StatusCode::OK => "200".to_owned(),
+                status => format!(
+                    "{status} {}: {}",
+                    result["error"]["param"].as_str().unwrap(),
+                    result["error"]["message"].as_str().unwrap()
+                ),
+            };
+            results.push(format!("trust={trust} {kwargs} -> {outcome}"));
+        }
+    }
+    expect_test::expect![[r#"
+        trust=false {"mm_processor_kwargs":{},"media_io_kwargs":{}} -> 200
+        trust=false {"mm_processor_kwargs":{"max_pixels":3136}} -> 400 Bad Request mm_processor_kwargs: Per-request mm_processor_kwargs are disabled by default because they can change multimodal preprocessing resource usage. Start the server with --trust-request-mm-kwargs only when clients are trusted.
+        trust=false {"media_io_kwargs":{"video":{"num_frames":4}}} -> 400 Bad Request media_io_kwargs: Per-request media_io_kwargs are disabled by default because they can change multimodal media loading resource usage. Start the server with --trust-request-mm-kwargs only when clients are trusted.
+        trust=false {"media_io_kwargs":{"image":{}}} -> 400 Bad Request media_io_kwargs: Per-request media_io_kwargs are disabled by default because they can change multimodal media loading resource usage. Start the server with --trust-request-mm-kwargs only when clients are trusted.
+        trust=false {"mm_processor_kwargs":{"max_pixels":3136},"media_io_kwargs":{"image":{}}} -> 400 Bad Request mm_processor_kwargs: Per-request mm_processor_kwargs are disabled by default because they can change multimodal preprocessing resource usage. Start the server with --trust-request-mm-kwargs only when clients are trusted.
+        trust=false {"mm_processor_kwargs":{"text_kwargs":{"padding":true}}} -> 400 Bad Request mm_processor_kwargs: Per-request mm_processor_kwargs are disabled by default because they can change multimodal preprocessing resource usage. Start the server with --trust-request-mm-kwargs only when clients are trusted.
+        trust=false {"mm_processor_kwargs":{"images_kwargs":1}} -> 400 Bad Request mm_processor_kwargs: Per-request mm_processor_kwargs are disabled by default because they can change multimodal preprocessing resource usage. Start the server with --trust-request-mm-kwargs only when clients are trusted.
+        trust=true {"mm_processor_kwargs":{},"media_io_kwargs":{}} -> 200
+        trust=true {"mm_processor_kwargs":{"max_pixels":3136}} -> 200
+        trust=true {"media_io_kwargs":{"video":{"num_frames":4}}} -> 400 Bad Request media_io_kwargs: per-request media_io_kwargs are not supported by the Rust frontend; only empty per-modality objects are accepted
+        trust=true {"media_io_kwargs":{"image":{}}} -> 200
+        trust=true {"mm_processor_kwargs":{"max_pixels":3136},"media_io_kwargs":{"image":{}}} -> 200
+        trust=true {"mm_processor_kwargs":{"text_kwargs":{"padding":true}}} -> 400 Bad Request mm_processor_kwargs: invalid mm_processor_kwargs: text_kwargs are not supported by the Rust frontend
+        trust=true {"mm_processor_kwargs":{"images_kwargs":1}} -> 200"#]].assert_eq(&results.join("\n"));
+}
+
 /// A chat render request for one image at `url`.
 fn render_image_request(url: &str) -> serde_json::Value {
     json!({

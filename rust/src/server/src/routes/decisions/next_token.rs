@@ -278,6 +278,8 @@ fn chat_request(
         session_id: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
+        mm_processor_kwargs: Default::default(),
+        media_io_kwargs: Default::default(),
     }
 }
 

@@ -11,6 +11,7 @@
 //! Raw media stays above `vllm-text`; this module lowers it into token IDs and
 //! opaque tensor payloads before the request is handed to text generation.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use llm_multimodal::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, warn};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
@@ -50,6 +52,7 @@ mod item;
 mod models;
 pub(crate) mod preprocessed;
 mod registry;
+mod request_kwargs;
 mod tensor;
 mod timing;
 mod tracker;
@@ -403,6 +406,11 @@ struct VisionModalitySupport {
     /// The modality's preprocessor config, consulted per request by the
     /// video sampling policy and media-aware prompt replacements.
     config: PreProcessorConfig,
+    /// `config` before parsing, for merging request processor kwargs.
+    raw_config: CheckpointProcessorConfig,
+    /// Digest of the request processor kwargs `processor` was rebuilt with;
+    /// see [`MultimodalModelInfo::with_request_processor_kwargs`].
+    kwargs_digest: Option<String>,
 }
 
 /// Model-owned audio preprocessor plus the resolved model contract for its output.
@@ -411,6 +419,66 @@ struct AudioModalitySupport {
     spec: ResolvedMultimodalSpec,
     placeholder: ResolvedPlaceholder,
     processor: Arc<dyn AudioPreProcessor>,
+}
+
+impl VisionModalitySupport {
+    /// Rebuild the processor with request processor kwargs merged over the
+    /// lane's config; a lane they do not reach is left as is.
+    fn apply_request_kwargs(
+        &mut self,
+        context: &MultimodalModelContext,
+        kwargs: &HashMap<String, Value>,
+        scope: &str,
+    ) -> Result<()> {
+        let honors_pixel_bounds = request_kwargs::honors_pixel_bounds(
+            self.spec.raw.name(),
+            self.spec.modality,
+            &self.config,
+        );
+        let Some((digest, raw_config, config)) = merge_request_kwargs(
+            honors_pixel_bounds,
+            self.spec.modality,
+            &self.raw_config,
+            kwargs,
+            scope,
+        )?
+        else {
+            return Ok(());
+        };
+        check_merged_pixel_bounds(&config, &self.config, self.spec.modality)?;
+        self.processor = context
+            .resolve_vision_processor(self.spec.raw, &config, self.spec.modality)
+            .map_err(|error| Error::InvalidMmProcessorKwargs(error.to_report_string()))?
+            .ok_or_else(|| {
+                multimodal!(
+                    "the {} processor did not resolve for the request config",
+                    self.spec.modality
+                )
+            })?;
+        self.config = config;
+        self.raw_config = raw_config;
+        self.kwargs_digest = Some(digest);
+        Ok(())
+    }
+}
+
+/// A lane's config with request processor kwargs merged in, raw and parsed,
+/// with the digest of the kwargs that reach it; `None` when none do.
+fn merge_request_kwargs(
+    honors_pixel_bounds: bool,
+    modality: Modality,
+    raw_config: &CheckpointProcessorConfig,
+    kwargs: &HashMap<String, Value>,
+    scope: &str,
+) -> Result<Option<(String, CheckpointProcessorConfig, PreProcessorConfig)>> {
+    let Some(digest) = request_kwargs_digest(kwargs, scope) else {
+        return Ok(None);
+    };
+    check_lane_request_kwargs(honors_pixel_bounds, modality, kwargs, scope)?;
+    let raw_config =
+        raw_config.with_kwargs(kwargs, scope).map_err(Error::InvalidMmProcessorKwargs)?;
+    let config = raw_config.parse().map_err(Error::InvalidMmProcessorKwargs)?;
+    Ok(Some((digest, raw_config, config)))
 }
 
 /// Model-repo config file locations consumed by multimodal support.
@@ -435,6 +503,22 @@ struct CheckpointProcessorConfig {
     /// Where the config came from, for parse errors.
     source: String,
     config: serde_json::Map<String, Value>,
+}
+
+/// A parsed config as the checkpoint JSON it parses from, for tests that build
+/// configs in Rust.
+#[cfg(test)]
+impl From<PreProcessorConfig> for CheckpointProcessorConfig {
+    fn from(config: PreProcessorConfig) -> Self {
+        let Value::Object(mut config) = serde_json::to_value(config).unwrap() else {
+            unreachable!("a config serializes to an object");
+        };
+        config.retain(|_, value| !value.is_null());
+        Self {
+            source: "test config".to_owned(),
+            config,
+        }
+    }
 }
 
 /// Load a modality's section from the combined processor config, falling back
@@ -470,37 +554,212 @@ fn load_preprocessor_config(
     }))
 }
 
-/// Resolve startup options into an effective config.
+impl CheckpointProcessorConfig {
+    /// This config with processor kwargs merged in: flat keys first, then the
+    /// modality's `scope` (`images_kwargs`, `videos_kwargs` or
+    /// `audio_kwargs`), each recursively, like Python's
+    /// `_merge_mm_processor_kwargs`.
+    fn with_kwargs(
+        &self,
+        kwargs: &HashMap<String, Value>,
+        scope: &str,
+    ) -> std::result::Result<Self, String> {
+        if kwargs.get("text_kwargs").is_some_and(|value| !is_empty_kwargs(value)) {
+            return Err("mm_processor_kwargs.text_kwargs is not supported".to_owned());
+        }
+        let flat = kwargs
+            .iter()
+            .filter(|(key, _)| !PROCESSOR_KWARGS_SCOPES.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let mut config = Value::Object(self.config.clone());
+        merge_processor_config(&mut config, &Value::Object(flat));
+        if let Some(scoped) = kwargs.get(scope).filter(|value| !value.is_null()) {
+            if !scoped.is_object() {
+                return Err(format!("mm_processor_kwargs.{scope} must be an object"));
+            }
+            merge_processor_config(&mut config, scoped);
+        }
+        let Value::Object(config) = config else {
+            unreachable!("merging into an object keeps it an object");
+        };
+        Ok(Self {
+            source: self.source.clone(),
+            config,
+        })
+    }
+
+    fn parse(&self) -> std::result::Result<PreProcessorConfig, String> {
+        PreProcessorConfig::from_value(Value::Object(self.config.clone()))
+            .map_err(|error| format!("failed to parse {}: {error}", self.source))
+    }
+}
+
+/// The `mm_processor_kwargs` keys that hold one modality's kwargs rather than
+/// a value for every modality.
+const PROCESSOR_KWARGS_SCOPES: [&str; 4] = [
+    "images_kwargs",
+    "videos_kwargs",
+    "audio_kwargs",
+    "text_kwargs",
+];
+
+/// Whether a kwargs value sets nothing: `null` or an empty object.
+fn is_empty_kwargs(value: &Value) -> bool {
+    value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+/// Merge startup processor kwargs into a checkpoint config.
 fn resolve_processor_config_overrides(
     checkpoint: CheckpointProcessorConfig,
     kwargs: &HashMap<String, Value>,
     scope: &str,
-) -> Result<PreProcessorConfig> {
-    if kwargs.get("text_kwargs").is_some_and(|value| {
-        !value.is_null() && !value.as_object().is_some_and(|values| values.is_empty())
-    }) {
-        bail_multimodal!("mm_processor_kwargs.text_kwargs is not supported");
+) -> Result<CheckpointProcessorConfig> {
+    checkpoint.with_kwargs(kwargs, scope).map_err(Error::Multimodal)
+}
+
+/// Refuse request kwargs for the text processor, which this frontend has no
+/// path for, for every request. What each lane honors is checked when its
+/// media is preprocessed; see [`check_lane_request_kwargs`].
+pub(crate) fn validate_request_processor_kwargs(kwargs: &HashMap<String, Value>) -> Result<()> {
+    if kwargs.get("text_kwargs").is_some_and(|value| !is_empty_kwargs(value)) {
+        return Err(Error::InvalidMmProcessorKwargs(
+            "text_kwargs are not supported by the Rust frontend".to_owned(),
+        ));
     }
-    let flat = kwargs
+    Ok(())
+}
+
+/// Refuse request processor kwargs that reach a lane but that its processor
+/// does not honor. Which keys a processor reads is model-specific and not
+/// exposed by `llm-multimodal`, and a key it ignores, or one that changes the
+/// encoder's input layout (`patch_size`, an audio `feature_size`), would
+/// silently differ from Python or break the engine. So only the keys known to
+/// work are accepted: the pixel bounds, as integers, on a lane
+/// whose processor honors them ([`request_kwargs::honors_pixel_bounds`]).
+fn check_lane_request_kwargs(
+    honors_pixel_bounds: bool,
+    modality: Modality,
+    kwargs: &HashMap<String, Value>,
+    scope: &str,
+) -> Result<()> {
+    let invalid = |message: String| Err(Error::InvalidMmProcessorKwargs(message));
+    // The lane's effective request values: its scope over the flat keys.
+    let mut effective = Value::Object(
+        kwargs
+            .iter()
+            .filter(|(key, _)| !PROCESSOR_KWARGS_SCOPES.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    match kwargs.get(scope) {
+        None | Some(Value::Null) => {}
+        Some(scoped @ Value::Object(_)) => merge_processor_config(&mut effective, scoped),
+        Some(_) => return invalid(format!("{scope} must be an object")),
+    }
+    // Report the first refused key in a stable order.
+    effective.sort_all_objects();
+    let Value::Object(effective) = effective else {
+        unreachable!("merging into an object keeps it an object");
+    };
+    for (key, value) in &effective {
+        let honored = honors_pixel_bounds
+            && match key.as_str() {
+                "min_pixels" | "max_pixels" => value.is_u64(),
+                "size" => value.as_object().is_some_and(|size| {
+                    !size.is_empty()
+                        && size.iter().all(|(edge, value)| {
+                            matches!(edge.as_str(), "shortest_edge" | "longest_edge")
+                                && value.is_u64()
+                        })
+                }),
+                _ => false,
+            };
+        if !honored {
+            return invalid(format!(
+                "`{key}` cannot be set per request for this model's {modality} input on the Rust \
+                 frontend, which honors only Qwen-VL `min_pixels`, `max_pixels` and \
+                 `size.shortest_edge`/`size.longest_edge` (integers)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the pixel bounds a lane's merged config gives its processor against
+/// the lane's server config, read as the processor reads them (`min_pixels`,
+/// else `size.shortest_edge`, and `max_pixels`, else `size.longest_edge`).
+/// Checking the config that is applied, not the request values, also covers
+/// values that delete an inherited bound (`"size": null`): a bound the merged
+/// config leaves unset gets the processor's own default, so it may be unset
+/// only where the server config leaves it unset too.
+///
+/// HF refuses a zero bound, which the processors here would clamp to one
+/// patch. And without a preprocessing budget (Python's
+/// `VLLM_MAX_MEDIA_PREPROCESSING_BYTES`), a request may lower the lane's
+/// bounds but not raise them past the server's upper bound.
+fn check_merged_pixel_bounds(
+    merged: &PreProcessorConfig,
+    server: &PreProcessorConfig,
+    modality: Modality,
+) -> Result<()> {
+    let invalid = |message: String| Err(Error::InvalidMmProcessorKwargs(message));
+    let bounds = |config: &PreProcessorConfig| {
+        (
+            config.min_pixels.or_else(|| config.get_shortest_edge()),
+            config.max_pixels.or_else(|| config.get_longest_edge()),
+        )
+    };
+    let (min, max) = bounds(merged);
+    let (server_min, cap) = bounds(server);
+    if min == Some(0) || max == Some(0) {
+        return invalid("pixel bounds must be positive".to_owned());
+    }
+    let Some(cap) = cap else {
+        return invalid(format!(
+            "the server configures no {modality} pixel bound for request pixel bounds to stay \
+             within"
+        ));
+    };
+    if min.is_none() && server_min.is_some() {
+        return invalid(format!(
+            "the request leaves the {modality} minimum pixel bound unset, which the server \
+             configures"
+        ));
+    }
+    match max {
+        Some(max) if max <= cap && min.is_none_or(|min| min <= cap) => Ok(()),
+        _ => {
+            let show = |bound: Option<usize>| bound.map_or("unset".to_owned(), |b| b.to_string());
+            invalid(format!(
+                "the request's {modality} pixel bounds (min {}, max {}) exceed the server's \
+                 bound {cap}; the Rust frontend lets a request lower the bounds only",
+                show(min),
+                show(max)
+            ))
+        }
+    }
+}
+
+/// The digest of the request processor kwargs that reach the modality of
+/// `scope`: the flat keys and that scope's object. `None` when none do. Like
+/// Python's multimodal hash factors, it keys the modality's cached items, since
+/// the same media then preprocesses differently.
+fn request_kwargs_digest(kwargs: &HashMap<String, Value>, scope: &str) -> Option<String> {
+    let factors = kwargs
         .iter()
-        .filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "images_kwargs" | "videos_kwargs" | "audio_kwargs" | "text_kwargs"
-            )
+        .filter(|(key, value)| {
+            !PROCESSOR_KWARGS_SCOPES.contains(&key.as_str())
+                || (key.as_str() == scope && !is_empty_kwargs(value))
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
-    let mut effective = Value::Object(checkpoint.config);
-    merge_processor_config(&mut effective, &Value::Object(flat));
-    if let Some(scoped) = kwargs.get(scope).filter(|value| !value.is_null()) {
-        if !scoped.is_object() {
-            bail_multimodal!("mm_processor_kwargs.{scope} must be an object");
-        }
-        merge_processor_config(&mut effective, scoped);
+    if factors.is_empty() {
+        return None;
     }
-    PreProcessorConfig::from_value(effective)
-        .map_err(|error| multimodal!("failed to parse {}: {error}", checkpoint.source))
+    let mut factors = Value::Object(factors);
+    factors.sort_all_objects();
+    Some(hex::encode(Sha256::digest(factors.to_string())))
 }
 
 /// Recursively merge mappings; other values replace the checkpoint value.
@@ -653,14 +912,14 @@ impl MultimodalModelInfo {
         )
     }
 
-    /// Resolve multimodal support from an assembled context and parsed
+    /// Resolve multimodal support from an assembled context and effective
     /// preprocessor configs.
     fn from_loaded(
         context: MultimodalModelContext,
         model_spec: &'static dyn ModelProcessorSpec,
-        preprocessor_config: PreProcessorConfig,
-        video_preprocessor_config: PreProcessorConfig,
-        audio_preprocessor_config: PreProcessorConfig,
+        preprocessor_config: CheckpointProcessorConfig,
+        video_preprocessor_config: CheckpointProcessorConfig,
+        audio_preprocessor_config: CheckpointProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
         media_access: &MediaAccess,
         registry: &MultimodalRegistry,
@@ -671,7 +930,7 @@ impl MultimodalModelInfo {
             preprocessor_config,
             video_preprocessor_config,
         )?;
-        let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
+        let audio = Self::resolve_audio_lane(&context, model_spec, audio_preprocessor_config)?;
 
         // The engine accepts the modalities the spec declares for this
         // checkpoint (read from its config), except those limited to 0.
@@ -784,6 +1043,59 @@ impl MultimodalModelInfo {
         }
     }
 
+    /// This model's multimodal support with a request's processor kwargs
+    /// merged over the server's, which Python's `_merge_mm_processor_kwargs`
+    /// gives the same precedence: the server config already holds the flat
+    /// and then scoped server kwargs, and the request's flat and then scoped
+    /// kwargs go over it. Each lane the kwargs reach gets its processor
+    /// rebuilt and its cache keys scoped by their digest; the other lanes are
+    /// shared.
+    ///
+    /// Only the lanes of the modalities in `media_parts` are rebuilt, and
+    /// only they check the kwargs, like Python, which processes the kwargs
+    /// with the media they apply to.
+    ///
+    /// Each lane accepts only the keys its processor is known to honor; see
+    /// [`check_lane_request_kwargs`].
+    pub(crate) fn with_request_processor_kwargs(
+        &self,
+        kwargs: &HashMap<String, Value>,
+        media_parts: &[MediaContentPart],
+    ) -> Result<Cow<'_, Self>> {
+        if kwargs.is_empty() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let spec_name = (self.image.as_ref().map(|lane| &lane.spec))
+            .or(self.video.as_ref().map(|lane| &lane.spec))
+            .map(|spec| spec.raw.name());
+        let completed;
+        let kwargs = if spec_name.is_some_and(request_kwargs::completes_size_aliases) {
+            completed = request_kwargs::complete_size_aliases(kwargs);
+            &completed
+        } else {
+            kwargs
+        };
+        let present = |modality| {
+            media_parts.iter().any(|part| media_part_limit_modality(part) == Some(modality))
+        };
+        let mut info = self.clone();
+        if let Some(image) = &mut info.image
+            && present(MmModality::Image)
+        {
+            image.apply_request_kwargs(&info.context, kwargs, "images_kwargs")?;
+        }
+        if let Some(video) = &mut info.video
+            && present(MmModality::Video)
+        {
+            video.apply_request_kwargs(&info.context, kwargs, "videos_kwargs")?;
+        }
+        // No audio processor honors a request key.
+        if info.audio.is_some() && present(MmModality::Audio) {
+            check_lane_request_kwargs(false, Modality::Audio, kwargs, "audio_kwargs")?;
+        }
+        Ok(Cow::Owned(info))
+    }
+
     /// Resolve the spec-backed vision lanes (image and video).
     ///
     /// A lane whose placeholder or vision processor does not resolve is
@@ -792,9 +1104,12 @@ impl MultimodalModelInfo {
     fn resolve_vision_lanes(
         context: &MultimodalModelContext,
         raw_spec: &'static dyn ModelProcessorSpec,
-        preprocessor_config: PreProcessorConfig,
-        video_preprocessor_config: PreProcessorConfig,
+        raw_preprocessor_config: CheckpointProcessorConfig,
+        raw_video_preprocessor_config: CheckpointProcessorConfig,
     ) -> Result<(Option<VisionModalitySupport>, Option<VisionModalitySupport>)> {
+        let preprocessor_config = raw_preprocessor_config.parse().map_err(Error::Multimodal)?;
+        let video_preprocessor_config =
+            raw_video_preprocessor_config.parse().map_err(Error::Multimodal)?;
         // Warn and disable the modality if the placeholder resolution fails.
         let resolve_placeholder =
             |modality: Modality| match ResolvedPlaceholder::resolve(raw_spec, context, modality) {
@@ -818,6 +1133,8 @@ impl MultimodalModelInfo {
                     placeholder,
                     processor,
                     config: preprocessor_config,
+                    raw_config: raw_preprocessor_config,
+                    kwargs_digest: None,
                 })
         } else {
             None
@@ -846,6 +1163,8 @@ impl MultimodalModelInfo {
                         placeholder,
                         processor,
                         config: video_preprocessor_config,
+                        raw_config: raw_video_preprocessor_config,
+                        kwargs_digest: None,
                     })
             }
         } else {
@@ -859,13 +1178,14 @@ impl MultimodalModelInfo {
     fn resolve_audio_lane(
         context: &MultimodalModelContext,
         raw_spec: &'static dyn ModelProcessorSpec,
-        preprocessor_config: &PreProcessorConfig,
+        raw_config: CheckpointProcessorConfig,
     ) -> Result<Option<AudioModalitySupport>> {
+        let preprocessor_config = raw_config.parse().map_err(Error::Multimodal)?;
         if !raw_spec.modality_limits(&context.metadata())?.contains_key(&Modality::Audio) {
             return Ok(None);
         }
 
-        let Some(processor) = context.resolve_audio_processor(raw_spec, preprocessor_config)?
+        let Some(processor) = context.resolve_audio_processor(raw_spec, &preprocessor_config)?
         else {
             warn!(
                 model_id = context.model_id,
@@ -996,6 +1316,7 @@ pub(crate) async fn finalize_rendered_prompt(
         return Ok((rendered.prompt, None));
     }
     let info = info.ok_or(Error::UnsupportedMultimodalRenderer)?;
+    let info = info.with_request_processor_kwargs(&request.mm_processor_kwargs, &media_parts)?;
     let mut prompt_token_ids = match rendered.prompt {
         Prompt::Text(prompt) => info
             .context
@@ -1441,7 +1762,17 @@ impl MultimodalModelInfo {
         };
         let video_sampling_policy = self.video_sampling_policy();
         let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&self.media_connector))
-            .with_image_transparency(transparency);
+            .with_image_transparency(transparency)
+            .with_cache_scopes([
+                (
+                    Modality::Image,
+                    self.image.as_ref().and_then(|image| image.kwargs_digest.clone()),
+                ),
+                (
+                    Modality::Video,
+                    self.video.as_ref().and_then(|video| video.kwargs_digest.clone()),
+                ),
+            ]);
         if let Some((sampling, default_fps)) = video_sampling_policy {
             tracker = tracker
                 .with_video_frame_sampling(sampling)
@@ -1586,9 +1917,9 @@ mod tests {
         MultimodalModelInfo::from_loaded(
             context,
             model_spec,
-            preprocessor_config,
-            video_preprocessor_config,
-            audio_preprocessor_config,
+            preprocessor_config.into(),
+            video_preprocessor_config.into(),
+            audio_preprocessor_config.into(),
             limit_mm_per_prompt,
             &MediaAccess::default(),
             &registry,
@@ -1658,6 +1989,113 @@ mod tests {
 
     pub(super) fn qwen3_vl_info() -> MultimodalModelInfo {
         test_info("qwen3_vl", qwen3_vl_config(), qwen3_vl_tokenizer())
+    }
+
+    /// Qwen3-VL with image and video configs that set `max_pixels`, the upper
+    /// bound request pixel bounds must stay within.
+    pub(super) fn qwen3_vl_info_with_max_pixels(max_pixels: usize) -> MultimodalModelInfo {
+        let config = PreProcessorConfig {
+            max_pixels: Some(max_pixels),
+            ..Default::default()
+        };
+        let context = MultimodalModelContext {
+            model_id: "qwen3_vl-test".to_owned(),
+            model_type: Some("qwen3_vl".to_owned()),
+            config: qwen3_vl_config(),
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        from_context(
+            context,
+            config.clone(),
+            config,
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// The Qwen3-VL processor keeps its default video bounds for a video lane
+    /// that falls back to an image-only config, so request bounds for video
+    /// are refused there, while images still take them.
+    #[test]
+    fn qwen3_vl_lanes_refuse_request_bounds_their_processor_would_misapply() {
+        let image_only = PreProcessorConfig {
+            image_processor_type: Some("Qwen2VLImageProcessorFast".to_owned()),
+            max_pixels: Some(1 << 20),
+            ..Default::default()
+        };
+        let context = MultimodalModelContext {
+            model_id: "qwen3_vl-test".to_owned(),
+            model_type: Some("qwen3_vl".to_owned()),
+            config: qwen3_vl_config(),
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        let fallback = from_context(
+            context,
+            image_only.clone(),
+            image_only,
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let kwargs = serde_json::from_value(json!({"max_pixels": 65536})).unwrap();
+        let part = |url: &str| match url.ends_with(".mp4") {
+            true => MediaContentPart::VideoUrl {
+                url: url.to_owned().into(),
+                uuid: None,
+                fps: None,
+                max_long_side_pixel: None,
+            },
+            false => MediaContentPart::ImageUrl {
+                url: url.to_owned().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            },
+        };
+        let video = [part("https://example.com/clip.mp4")];
+        let image = [part("https://example.com/a.png")];
+        let error = fallback.with_request_processor_kwargs(&kwargs, &video).err().unwrap();
+        assert!(
+            matches!(error, Error::InvalidMmProcessorKwargs(_)),
+            "{error}"
+        );
+        assert!(fallback.with_request_processor_kwargs(&kwargs, &image).is_ok());
+        // A dedicated video config honors them.
+        let bounded = qwen3_vl_info_with_max_pixels(1 << 20);
+        assert!(bounded.with_request_processor_kwargs(&kwargs, &video).is_ok());
+
+        // So does no lane with resizing disabled: its processor would plan the
+        // grid by the bounds and then fail on the unresized image.
+        let no_resize = PreProcessorConfig {
+            do_resize: Some(false),
+            max_pixels: Some(1 << 20),
+            ..Default::default()
+        };
+        let context = MultimodalModelContext {
+            model_id: "qwen3_vl-test".to_owned(),
+            model_type: Some("qwen3_vl".to_owned()),
+            config: qwen3_vl_config(),
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        let no_resize = from_context(
+            context,
+            no_resize.clone(),
+            no_resize,
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+        for media in [&image, &video] {
+            let error = no_resize.with_request_processor_kwargs(&kwargs, media).err().unwrap();
+            assert!(
+                matches!(error, Error::InvalidMmProcessorKwargs(_)),
+                "{error}"
+            );
+        }
     }
 
     /// Renderer producing one `<|image_pad|>` placeholder for the request's
@@ -2401,6 +2839,8 @@ mod tests {
         let config = |scope| {
             resolve_processor_config_overrides(checkpoint.clone(), &kwargs, scope)
                 .unwrap()
+                .parse()
+                .unwrap()
                 .extra
         };
         let configs = json!({
@@ -2425,6 +2865,144 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lane_request_kwargs_accept_only_honored_keys() {
+        let check = |honors, modality, kwargs: Value, scope| {
+            let kwargs = serde_json::from_value(kwargs).unwrap();
+            check_lane_request_kwargs(honors, modality, &kwargs, scope).is_ok()
+        };
+        let bounds = json!({
+            "min_pixels": 3136,
+            "videos_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 12544}},
+        });
+        assert!(check(
+            true,
+            Modality::Image,
+            bounds.clone(),
+            "images_kwargs"
+        ));
+        assert!(check(
+            true,
+            Modality::Video,
+            bounds.clone(),
+            "videos_kwargs"
+        ));
+        // A lane whose processor honors none of them.
+        assert!(!check(
+            false,
+            Modality::Image,
+            bounds.clone(),
+            "images_kwargs"
+        ));
+        assert!(!check(false, Modality::Audio, bounds, "audio_kwargs"));
+        for kwargs in [
+            json!({"patch_size": 16}),
+            json!({"max_pixels": -1}),
+            json!({"max_pixels": null}),
+            json!({"size": {"height": 224}}),
+            json!({"images_kwargs": {"do_resize": false}}),
+            json!({"images_kwargs": 1}),
+        ] {
+            assert!(!check(true, Modality::Image, kwargs, "images_kwargs"));
+        }
+        for kwargs in [
+            json!({"videos_kwargs": {"do_sample_frames": true, "num_frames": 16}}),
+            json!({"fps": 4}),
+            json!({"load_audio_from_video": true}),
+        ] {
+            assert!(!check(true, Modality::Video, kwargs, "videos_kwargs"));
+        }
+        // The effective value is checked: a scoped value overrides a flat one,
+        // and another scope does not reach the lane.
+        let shadowed = json!({"max_pixels": null, "images_kwargs": {"max_pixels": 4096}});
+        assert!(check(true, Modality::Image, shadowed, "images_kwargs"));
+        let elsewhere = json!({"audio_kwargs": {"feature_size": 64}, "videos_kwargs": 1});
+        assert!(check(true, Modality::Image, elsewhere, "images_kwargs"));
+    }
+
+    #[test]
+    fn merged_pixel_bounds_stay_positive_and_within_the_server_bound() {
+        let parse = |config: Value| PreProcessorConfig::from_value(config).unwrap();
+        let check = |merged: Value, server: Value| {
+            check_merged_pixel_bounds(&parse(merged), &parse(server), Modality::Image).is_ok()
+        };
+        let server = json!({"min_pixels": 3136, "max_pixels": 12544});
+        assert!(check(
+            json!({"min_pixels": 3136, "max_pixels": 12544}),
+            server.clone()
+        ));
+        // A pixel key shadows its `size` edge, as in the processor.
+        let shadowed = json!({"min_pixels": 1, "max_pixels": 4096, "size": {"longest_edge": 0}});
+        assert!(check(shadowed, server.clone()));
+        let size = json!({"size": {"shortest_edge": 1, "longest_edge": 4096}});
+        assert!(check(size, server.clone()));
+        // A minimum the server leaves unset may stay unset.
+        assert!(check(
+            json!({"max_pixels": 4096}),
+            json!({"max_pixels": 12544})
+        ));
+        for merged in [
+            json!({"min_pixels": 3136, "max_pixels": 0}),
+            json!({"min_pixels": 0, "max_pixels": 4096}),
+            json!({"min_pixels": 3136, "max_pixels": 12545}),
+            json!({"min_pixels": 50176, "max_pixels": 4096}),
+            // A bound left unset gets the processor's own default.
+            json!({"size": {"shortest_edge": 4096}}),
+            json!({"max_pixels": 4096}),
+        ] {
+            assert!(!check(merged, server.clone()));
+        }
+        assert!(!check(json!({"max_pixels": 3136}), json!({})));
+    }
+
+    /// Bounds are checked on the config that is applied: a flat `"size":
+    /// null` deletes both inherited bounds, and a scoped bound restores only
+    /// one of them.
+    #[test]
+    fn request_deleting_the_server_bound_is_refused() {
+        let config = PreProcessorConfig::from_value(json!({
+            "size": {"shortest_edge": 3136, "longest_edge": 65536},
+        }))
+        .unwrap();
+        let context = MultimodalModelContext {
+            model_id: "qwen3_vl-test".to_owned(),
+            model_type: Some("qwen3_vl".to_owned()),
+            config: qwen3_vl_config(),
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        let info = from_context(
+            context,
+            config.clone(),
+            config,
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .unwrap();
+        let image = [MediaContentPart::ImageUrl {
+            url: "https://example.com/a.png".to_owned().into(),
+            detail: None,
+            uuid: None,
+            max_long_side_pixel: None,
+        }];
+        let kwargs = |kwargs: Value| serde_json::from_value(kwargs).unwrap();
+        let lowered = kwargs(json!({"images_kwargs": {"min_pixels": 4096}}));
+        assert!(info.with_request_processor_kwargs(&lowered, &image).is_ok());
+        // Deleting either inherited bound is refused, whichever one the
+        // request then sets.
+        for deleted in [
+            json!({"size": null, "images_kwargs": {"min_pixels": 4096}}),
+            json!({"size": null, "images_kwargs": {"max_pixels": 4096}}),
+        ] {
+            let deleted = kwargs(deleted);
+            let error = info.with_request_processor_kwargs(&deleted, &image).err().unwrap();
+            assert!(
+                matches!(error, Error::InvalidMmProcessorKwargs(_)),
+                "{error}"
+            );
+        }
+    }
+
     /// Options use the HF key names the checkpoint config uses, including
     /// ones the parsed config renames (`resample` → `resampling`).
     #[test]
@@ -2435,8 +3013,10 @@ mod tests {
                 source: "preprocessor_config.json".to_owned(),
                 config: serde_json::from_value(checkpoint).unwrap(),
             };
-            let config =
-                resolve_processor_config_overrides(checkpoint, &kwargs, "images_kwargs").unwrap();
+            let config = resolve_processor_config_overrides(checkpoint, &kwargs, "images_kwargs")
+                .unwrap()
+                .parse()
+                .unwrap();
             assert_eq!(config.resampling, Some(3));
         }
     }

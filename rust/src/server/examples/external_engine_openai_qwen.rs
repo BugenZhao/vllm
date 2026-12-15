@@ -79,6 +79,7 @@ async fn main() -> Result<()> {
         default_chat_template_kwargs: None,
         reasoning_effort_map: HashMap::new(),
         trust_request_chat_template: false,
+        trust_request_mm_kwargs: false,
         exclude_tools_when_tool_choice_none: false,
         limit_mm_per_prompt: HashMap::new(),
         mm_processor_kwargs: HashMap::new(),

@@ -823,6 +823,16 @@ pub struct ChatRequest {
     /// and [`CollectedAssistantMessage::prompt_text`](crate::CollectedAssistantMessage::prompt_text).
     #[serde(default)]
     pub return_prompt_text: bool,
+    /// Per-request multimodal processor options, merged over the server's
+    /// `--mm-processor-kwargs`. Non-empty only with
+    /// `--trust-request-mm-kwargs`.
+    #[serde(default)]
+    pub mm_processor_kwargs: HashMap<String, Value>,
+    /// Per-request media loading options, keyed by modality. Non-empty only
+    /// with `--trust-request-mm-kwargs`, and then each modality's map must be
+    /// empty: the HTTP routes apply no per-request loader options yet.
+    #[serde(default)]
+    pub media_io_kwargs: HashMap<String, Value>,
 }
 
 impl ChatRequest {
@@ -845,6 +855,8 @@ impl ChatRequest {
             session_id: None,
             lora_request: None,
             return_prompt_text: false,
+            mm_processor_kwargs: HashMap::new(),
+            media_io_kwargs: HashMap::new(),
         }
     }
 

@@ -23,6 +23,8 @@ use llm_multimodal::{
     RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource,
 };
 
+use sha2::{Digest as _, Sha256};
+
 use crate::error::{Result, bail_mm_uuid_reference};
 
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
@@ -79,6 +81,9 @@ pub(super) struct AsyncMultiModalTracker {
     image_transparency: TransparencyPolicy,
     video_frame_sampling: FrameSampling,
     default_video_sample_fps: Option<f64>,
+    /// Per-modality suffixes of the cache keys, for media preprocessed with
+    /// request processor kwargs.
+    cache_scopes: Vec<(Modality, String)>,
 }
 
 impl AsyncMultiModalTracker {
@@ -88,7 +93,29 @@ impl AsyncMultiModalTracker {
             image_transparency: TransparencyPolicy::CompositeOverWhite,
             video_frame_sampling: FrameSampling::default(),
             default_video_sample_fps: None,
+            cache_scopes: Vec::new(),
         }
+    }
+
+    /// Scope each modality's cache keys, uuid and content ones alike, by the
+    /// digest of the request processor kwargs its media is preprocessed with:
+    /// the same media then gives different items.
+    pub(super) fn with_cache_scopes(
+        mut self,
+        scopes: impl IntoIterator<Item = (Modality, Option<String>)>,
+    ) -> Self {
+        self.cache_scopes = scopes
+            .into_iter()
+            .filter_map(|(modality, scope)| Some((modality, scope?)))
+            .collect();
+        self
+    }
+
+    fn cache_scope(&self, modality: Modality) -> Option<&str> {
+        self.cache_scopes
+            .iter()
+            .find(|(scoped, _)| *scoped == modality)
+            .map(|(_, scope)| scope.as_str())
     }
 
     pub(super) fn with_image_transparency(mut self, transparency: TransparencyPolicy) -> Self {
@@ -118,6 +145,7 @@ impl AsyncMultiModalTracker {
         let (images, videos, audios) = tokio::try_join!(
             fetch_plans(
                 image_plans,
+                self.cache_scope(Modality::Image),
                 |s| self.connector.fetch_image_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_image_with_transparency(
@@ -129,6 +157,7 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 video_plans,
+                self.cache_scope(Modality::Video),
                 |s| self.connector.fetch_video_bytes(s),
                 |b, c| {
                     llm_multimodal::hasher::hash_video_with_sampling(
@@ -141,6 +170,7 @@ impl AsyncMultiModalTracker {
             ),
             fetch_plans(
                 audio_plans,
+                self.cache_scope(Modality::Audio),
                 |s| self.connector.fetch_audio_bytes(s),
                 |b, _| llm_multimodal::hasher::hash_audio(b),
             ),
@@ -267,7 +297,7 @@ impl AsyncMultiModalTracker {
             };
             let plan = match uuid {
                 Some(uuid) => {
-                    let key = format!("uuid:{uuid}");
+                    let key = uuid_cache_key(modality, &uuid, self.cache_scope(modality));
                     if is_cached(modality, &key) {
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {
@@ -318,8 +348,43 @@ enum FetchPlan {
     Deferred(Option<MediaSource>, usize, String),
 }
 
+/// Separates a content cache key from its scope; see
+/// [`AsyncMultiModalTracker::with_cache_scopes`].
+const CACHE_SCOPE_SEPARATOR: &str = "#mm_processor_kwargs=";
+
+/// The cache key of a `modality` item a client names by `uuid`, scoped by
+/// `scope`, if any. A scoped key hashes the modality, uuid and scope under a
+/// prefix of its own, so no client uuid can spell another item's scoped key,
+/// and an image and a video named alike stay apart, as in Python.
+fn uuid_cache_key(modality: Modality, uuid: &str, scope: Option<&str>) -> String {
+    match scope {
+        Some(scope) => {
+            let digest = Sha256::digest(format!("{modality}\0{uuid}\0{scope}"));
+            format!("uuid-mm-kwargs:{}", hex::encode(digest))
+        }
+        None => format!("uuid:{uuid}"),
+    }
+}
+
+/// A content cache key scoped by `scope`, if any. Clients never name content
+/// keys, so appending the scope cannot collide.
+fn scoped_cache_key(key: String, scope: Option<&str>) -> String {
+    match scope {
+        Some(scope) => format!("{key}{CACHE_SCOPE_SEPARATOR}{scope}"),
+        None => key,
+    }
+}
+
+/// The media hash a content cache key carries, without its scope; `None` for
+/// a uuid key.
+pub(super) fn content_hash(key: &str) -> Option<&str> {
+    let hash = key.strip_prefix("content:")?;
+    Some(hash.split_once(CACHE_SCOPE_SEPARATOR).map_or(hash, |(hash, _)| hash))
+}
+
 async fn fetch_plans<S, Cfg, Fut>(
     plans: Vec<(FetchPlan, Cfg)>,
+    scope: Option<&str>,
     fetch: impl Fn(MediaSource) -> Fut,
     hash: impl Fn(&[u8], &Cfg) -> String,
 ) -> Result<Vec<(RawMediaInput<S, Cfg>, String)>>
@@ -340,8 +405,9 @@ where
                 )),
                 FetchPlan::Fetch(source, uuid_key) => {
                     let raw = fetch(source).await?;
-                    let key =
-                        uuid_key.unwrap_or_else(|| format!("content:{}", hash(&raw.bytes, &cfg)));
+                    let key = uuid_key.unwrap_or_else(|| {
+                        scoped_cache_key(format!("content:{}", hash(&raw.bytes, &cfg)), scope)
+                    });
                     Ok((RawMediaInput::Fetched(raw, cfg), key))
                 }
             }
@@ -437,6 +503,18 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_uuid_keys_name_one_item() {
+        let key = |modality, uuid, scope| uuid_cache_key(modality, uuid, scope);
+        assert_eq!(key(Modality::Image, "a", None), "uuid:a");
+        let scoped = key(Modality::Image, "a", Some("d"));
+        assert!(scoped.starts_with("uuid-mm-kwargs:"), "{scoped}");
+        assert_ne!(scoped, key(Modality::Video, "a", Some("d")));
+        assert_ne!(scoped, key(Modality::Image, "a", Some("e")));
+        assert_ne!(scoped, key(Modality::Image, "b", Some("d")));
+        assert_ne!(scoped, key(Modality::Image, "a#d", None));
+    }
 
     #[test]
     fn long_side_pixel_bounds_match_upstream() {

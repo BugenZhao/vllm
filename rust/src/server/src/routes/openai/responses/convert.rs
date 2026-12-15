@@ -136,8 +136,8 @@ pub(crate) fn prepare_responses_request(
         priority,
         cache_salt,
         chat_template_kwargs,
-        media_io_kwargs: _,
-        mm_processor_kwargs: _,
+        media_io_kwargs,
+        mm_processor_kwargs,
         enable_response_messages: _,
         structured_outputs,
         kv_transfer_params,
@@ -288,6 +288,8 @@ pub(crate) fn prepare_responses_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
+        mm_processor_kwargs: mm_processor_kwargs.unwrap_or_default(),
+        media_io_kwargs: media_io_kwargs.unwrap_or_default(),
     };
 
     let meta = ResponseMeta {
@@ -1148,6 +1150,27 @@ mod tests {
         assert_eq!(usage.input_tokens_details.cache_write_tokens, 4);
         assert_eq!(usage.output_tokens_details.reasoning_tokens, 2);
         assert_eq!(usage.total_tokens, 12);
+    }
+
+    /// Like chat completions, Responses hands both multimodal kwargs to the
+    /// chat request, whose processor applies the trust policy.
+    #[test]
+    fn multimodal_kwargs_reach_the_chat_request() {
+        let request = serde_json::from_value::<ResponsesRequest>(json!({
+            "input": "hello",
+            "mm_processor_kwargs": {"max_pixels": 3136},
+            "media_io_kwargs": {"image": {}},
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+        let chat_request = &prepared.chat_request;
+        assert_eq!(chat_request.mm_processor_kwargs["max_pixels"], 3136);
+        assert_eq!(chat_request.media_io_kwargs["image"], json!({}));
     }
 
     #[test]

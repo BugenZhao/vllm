@@ -1492,9 +1492,9 @@ mod tests {
         let info = MultimodalModelInfo::from_loaded(
             context,
             model_spec,
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
-            PreProcessorConfig::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
             HashMap::new(),
             &Default::default(),
             &registry,

@@ -54,6 +54,27 @@ pub enum Error {
     #[error("chat_template is not supported by this chat renderer")]
     UnsupportedRequestChatTemplate,
     #[error(
+        "Per-request mm_processor_kwargs are disabled by default because they can change \
+         multimodal preprocessing resource usage. Start the server with \
+         --trust-request-mm-kwargs only when clients are trusted."
+    )]
+    UntrustedRequestMmProcessorKwargs,
+    #[error(
+        "Per-request media_io_kwargs are disabled by default because they can change \
+         multimodal media loading resource usage. Start the server with \
+         --trust-request-mm-kwargs only when clients are trusted."
+    )]
+    UntrustedRequestMediaIoKwargs,
+    /// Request processor kwargs this frontend cannot apply, or that do not
+    /// form a valid processor config.
+    #[error("invalid mm_processor_kwargs: {0}")]
+    InvalidMmProcessorKwargs(String),
+    #[error(
+        "per-request media_io_kwargs are not supported by the Rust frontend; only empty \
+         per-modality objects are accepted"
+    )]
+    UnsupportedRequestMediaIoKwargs,
+    #[error(
         "--chat-template is not supported by the `{renderer}` renderer; use --tokenizer-mode hf to render a Jinja chat template"
     )]
     UnsupportedChatTemplateOption { renderer: String },
@@ -236,6 +257,12 @@ impl Error {
             Self::UntrustedRequestChatTemplate
             | Self::UnsupportedRequestChatTemplate
             | Self::InvalidRequestChatTemplate { .. } => ErrorKind::invalid_param("chat_template"),
+            Self::UntrustedRequestMmProcessorKwargs | Self::InvalidMmProcessorKwargs(_) => {
+                ErrorKind::invalid_param("mm_processor_kwargs")
+            }
+            Self::UntrustedRequestMediaIoKwargs | Self::UnsupportedRequestMediaIoKwargs => {
+                ErrorKind::invalid_param("media_io_kwargs")
+            }
             Self::InvalidChatTemplateKwargs { .. } => {
                 ErrorKind::invalid_param("chat_template_kwargs")
             }

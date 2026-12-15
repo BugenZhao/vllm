@@ -240,6 +240,7 @@ async fn build_state(
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
+        .with_trust_request_mm_kwargs(config.trust_request_mm_kwargs)
         .with_mm_processor_cache(mm_processor_cache);
 
     let decisions = match config.decisions_read_strategy {

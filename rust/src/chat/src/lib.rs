@@ -97,6 +97,9 @@ pub struct ChatRequestProcessor {
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     exclude_tools_when_tool_choice_none: bool,
+    /// Whether requests may carry non-empty `mm_processor_kwargs` and
+    /// `media_io_kwargs`, which can change their preprocessing cost.
+    trust_request_mm_kwargs: bool,
     /// Shm multimodal processor cache shared with the engine's workers, from
     /// `--mm-processor-cache-type shm`. Only requests submitted to that
     /// engine use it, since only its workers consume the shm handles.
@@ -121,6 +124,7 @@ impl ChatRequestProcessor {
             tool_strict_level: None,
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
+            trust_request_mm_kwargs: false,
             mm_processor_cache: None,
         }
     }
@@ -155,6 +159,36 @@ impl ChatRequestProcessor {
     pub fn with_exclude_tools_when_tool_choice_none(mut self, exclude: bool) -> Self {
         self.exclude_tools_when_tool_choice_none = exclude;
         self
+    }
+
+    /// Configure whether requests may carry non-empty `mm_processor_kwargs`
+    /// and `media_io_kwargs` (`--trust-request-mm-kwargs`).
+    pub fn with_trust_request_mm_kwargs(mut self, trust: bool) -> Self {
+        self.trust_request_mm_kwargs = trust;
+        self
+    }
+
+    /// Check the request's multimodal kwargs, for every request, with media
+    /// or without, like Python's `MultiModalRequestPolicy`: without
+    /// `--trust-request-mm-kwargs` both must be empty. Trusted
+    /// `media_io_kwargs` may only name modalities with empty options.
+    fn validate_request_mm_kwargs(&self, request: &ChatRequest) -> Result<()> {
+        if !self.trust_request_mm_kwargs {
+            if !request.mm_processor_kwargs.is_empty() {
+                return Err(Error::UntrustedRequestMmProcessorKwargs);
+            }
+            if !request.media_io_kwargs.is_empty() {
+                return Err(Error::UntrustedRequestMediaIoKwargs);
+            }
+            return Ok(());
+        }
+        multimodal::validate_request_processor_kwargs(&request.mm_processor_kwargs)?;
+        if (request.media_io_kwargs.values())
+            .any(|options| !options.as_object().is_some_and(|options| options.is_empty()))
+        {
+            return Err(Error::UnsupportedRequestMediaIoKwargs);
+        }
+        Ok(())
     }
 
     async fn finalize_rendered_prompt(
@@ -225,6 +259,7 @@ impl ChatRequestProcessor {
     ) -> Result<(TextRequest, Option<String>)> {
         // Stamp before rendering so render and tokenize count toward TTFT/e2e.
         let arrival_time = vllm_llm::current_unix_timestamp_secs();
+        self.validate_request_mm_kwargs(&request)?;
         if self.exclude_tools_when_tool_choice_none {
             request.tool_context.exclude_initial_tools_if_none();
         }
@@ -441,6 +476,13 @@ impl ChatLlm {
     /// `tool_choice` is `none`.
     pub fn with_exclude_tools_when_tool_choice_none(mut self, exclude: bool) -> Self {
         self.processor.exclude_tools_when_tool_choice_none = exclude;
+        self
+    }
+
+    /// Set whether requests may carry non-empty `mm_processor_kwargs` and
+    /// `media_io_kwargs` (`--trust-request-mm-kwargs`).
+    pub fn with_trust_request_mm_kwargs(mut self, trust: bool) -> Self {
+        self.processor.trust_request_mm_kwargs = trust;
         self
     }
 

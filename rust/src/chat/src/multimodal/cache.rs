@@ -147,6 +147,7 @@ pub(super) mod tests {
 
     use super::super::tests::{
         QWEN3_IMAGE_PAD_ID, kimi_k3_info, muse_spark_info, nemotron_omni_info, qwen3_vl_info,
+        qwen3_vl_info_with_max_pixels,
     };
     use super::*;
 
@@ -357,6 +358,58 @@ pub(super) mod tests {
 
         assert_eq!(prepare(None).await, by_content);
         assert_eq!(prepare(Some(uuid)).await, by_uuid);
+    }
+
+    /// Items preprocessed with request processor kwargs are cached under
+    /// their own keys: a warm item is reused only by a request with the same
+    /// kwargs, and a uuid-only request with other kwargs misses.
+    #[tokio::test]
+    async fn request_processor_kwargs_scope_warm_cache_items() {
+        let shm = test_shm_cache();
+        let info = qwen3_vl_info_with_max_pixels(1 << 20);
+        let prepare = async |kwargs: serde_json::Value, with_data: bool| {
+            let kwargs = serde_json::from_value(kwargs).unwrap();
+            let url = match with_data {
+                true => format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                false => String::new(),
+            };
+            let media_part = MediaContentPart::ImageUrl {
+                max_long_side_pixel: None,
+                url: url.into(),
+                detail: None,
+                uuid: Some("image".to_owned()),
+            };
+            let info = info
+                .with_request_processor_kwargs(&kwargs, std::slice::from_ref(&media_part))
+                .unwrap();
+            let mut tokens = vec![1, QWEN3_IMAGE_PAD_ID, 2];
+            let features = info
+                .prepare_multimodal(
+                    vec![media_part],
+                    &mut tokens,
+                    ModelDtype::Float32,
+                    None,
+                    Some(&shm.pins()),
+                )
+                .await?;
+            Ok::<_, crate::error::Error>(features[0].mm_hash.clone().unwrap())
+        };
+        use serde_json::json;
+
+        let small = json!({"max_pixels": 65536});
+        let plain = prepare(json!({}), true).await.unwrap();
+        let scoped = prepare(small.clone(), true).await.unwrap();
+        assert_eq!(plain, "uuid:image");
+        assert!(scoped.starts_with("uuid-mm-kwargs:"), "{scoped}");
+        assert!(shm.is_cached(&plain) && shm.is_cached(&scoped));
+        // Warm hits need no data.
+        assert_eq!(prepare(json!({}), false).await.unwrap(), plain);
+        assert_eq!(prepare(small, false).await.unwrap(), scoped);
+        let miss = prepare(json!({"max_pixels": 131072}), false).await.unwrap_err();
+        assert!(
+            matches!(miss, crate::error::Error::MmUuidReference { .. }),
+            "{miss}"
+        );
     }
 
     const INVALID_BYTES: &[u8] = b"not-valid-media";

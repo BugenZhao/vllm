@@ -229,6 +229,11 @@ pub struct RenderArgs {
     /// them.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     trust_request_chat_template: bool,
+    /// Whether to trust per-request multimodal kwargs (`mm_processor_kwargs`
+    /// and `media_io_kwargs`). If false, the server rejects non-empty values
+    /// because they can change multimodal preprocessing resource usage.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    trust_request_mm_kwargs: bool,
     /// Exclude tool definitions from the prompt when `tool_choice` is `none`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     exclude_tools_when_tool_choice_none: bool,
@@ -313,6 +318,7 @@ impl RenderArgs {
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
             reasoning_effort_map: self.reasoning_effort_map.unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
+            trust_request_mm_kwargs: self.trust_request_mm_kwargs,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             chat_template_content_format: self.chat_template_content_format,
             max_model_len: self.max_model_len,
@@ -553,6 +559,13 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub trust_request_chat_template: bool,
+
+    /// Whether to trust per-request multimodal kwargs (`mm_processor_kwargs`
+    /// and `media_io_kwargs`). If false, the server rejects non-empty values
+    /// because they can change multimodal preprocessing resource usage.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    #[serde(default)]
+    pub trust_request_mm_kwargs: bool,
 
     /// If specified, exclude tool definitions in prompts when
     /// tool_choice='none'.
@@ -1210,6 +1223,7 @@ impl SharedRuntimeArgs {
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
             reasoning_effort_map: self.reasoning_effort_map.clone().unwrap_or_default(),
             trust_request_chat_template: self.trust_request_chat_template,
+            trust_request_mm_kwargs: self.trust_request_mm_kwargs,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),

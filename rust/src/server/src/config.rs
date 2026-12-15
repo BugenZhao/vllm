@@ -417,6 +417,9 @@ pub struct ServerConfig {
     pub reasoning_effort_map: HashMap<ReasoningEffort, String>,
     /// Whether requests may supply their own chat template.
     pub trust_request_chat_template: bool,
+    /// Whether requests may carry non-empty `mm_processor_kwargs` and
+    /// `media_io_kwargs`.
+    pub trust_request_mm_kwargs: bool,
     /// Whether request-level tools are left out of the prompt when
     /// `tool_choice` is `none`.
     pub exclude_tools_when_tool_choice_none: bool,

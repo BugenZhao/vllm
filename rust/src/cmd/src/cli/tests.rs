@@ -411,6 +411,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        trust_request_mm_kwargs: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -4384,6 +4385,7 @@ fn serve_args_accept_handshake_aliases() {
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
+                        trust_request_mm_kwargs: false,
                         exclude_tools_when_tool_choice_none: false,
                         limit_mm_per_prompt: {},
                         mm_processor_cache_type: None,
@@ -4713,6 +4715,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                trust_request_mm_kwargs: false,
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
@@ -4879,6 +4882,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                trust_request_mm_kwargs: false,
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},
@@ -5038,6 +5042,51 @@ fn frontend_config_trusts_request_chat_template_from_args_json() {
     assert!(args.into_config().unwrap().server.trust_request_chat_template);
 }
 
+/// `--trust-request-mm-kwargs` reaches the server and render configs, from
+/// the flag and from Python's `--args-json`.
+#[test]
+fn trust_request_mm_kwargs_reaches_config() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--trust-request-mm-kwargs",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    assert!(args.to_server_config().trust_request_mm_kwargs);
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "999999",
+        "--output-listener-fd",
+        "999998",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","trust_request_mm_kwargs":true}"#,
+    ])
+    .unwrap();
+    let Command::Frontend(args) = cli.command else {
+        panic!("expected frontend args");
+    };
+    assert!(args.into_config().unwrap().server.trust_request_mm_kwargs);
+
+    for (flag, trusted) in [(None, false), (Some("--trust-request-mm-kwargs"), true)] {
+        let cli =
+            Cli::try_parse_from(["vllm-rs", "render", "Qwen/Qwen3-0.6B"].into_iter().chain(flag))
+                .unwrap();
+        let Command::Render(args) = cli.command else {
+            panic!("expected render args");
+        };
+        assert_eq!(args.into_config().trust_request_mm_kwargs, trusted);
+    }
+}
+
 #[test]
 fn root_path_reaches_config_from_serve_args_and_args_json() {
     let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B", "--root-path", "/llm"])
@@ -5151,6 +5200,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 default_chat_template_kwargs: None,
                 reasoning_effort_map: {},
                 trust_request_chat_template: false,
+                trust_request_mm_kwargs: false,
                 exclude_tools_when_tool_choice_none: false,
                 limit_mm_per_prompt: {},
                 mm_processor_kwargs: {},

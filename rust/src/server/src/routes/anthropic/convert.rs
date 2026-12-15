@@ -143,6 +143,8 @@ pub(super) fn prepare_chat_request(
         session_id: request_context.session_id,
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
+        mm_processor_kwargs: Default::default(),
+        media_io_kwargs: Default::default(),
     })
 }
 
