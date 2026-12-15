@@ -221,7 +221,7 @@ enum KimiK3Mode {
         /// The reasoning emitted so far in this channel. A `response` close
         /// here means the model skipped the channel and this text was its
         /// reply.
-        reasoning: String,
+        reasoning: DecodedText,
     },
     /// Inside the `response` channel.
     Response,
@@ -316,7 +316,7 @@ impl KimiK3UnifiedParser {
         };
         self.mode = match tag.trim() {
             "think" => KimiK3Mode::PrefilledReasoning {
-                reasoning: String::new(),
+                reasoning: DecodedText::default(),
             },
             "response" => KimiK3Mode::Response,
             _ => KimiK3Mode::Idle,
@@ -330,10 +330,10 @@ impl KimiK3UnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            KimiK3Event::Text => output.push_text(piece.text),
+            KimiK3Event::Text => output.push_text(piece),
             KimiK3Event::Reasoning => {
                 if let KimiK3Mode::PrefilledReasoning { reasoning } = &mut self.mode {
-                    reasoning.push_str(&piece.text);
+                    reasoning.append(piece.clone());
                 }
                 output.push_reasoning(piece);
             }
@@ -453,10 +453,10 @@ impl KimiK3UnifiedParser {
         }
     }
 
-    fn reset_state(&mut self) -> String {
+    fn reset_state(&mut self) -> DecodedText {
         self.mode = KimiK3Mode::Idle;
         self.emitted_call_count = 0;
-        self.buffer.take().text
+        self.buffer.take()
     }
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
@@ -503,7 +503,7 @@ impl UnifiedParser for KimiK3UnifiedParser {
 
         match &self.mode {
             KimiK3Mode::Idle | KimiK3Mode::Response => {
-                output.push_text(self.buffer.take().text);
+                output.push_text(self.buffer.take());
             }
             KimiK3Mode::Reasoning | KimiK3Mode::PrefilledReasoning { .. } => {
                 output.push_reasoning(self.buffer.take());
@@ -521,7 +521,7 @@ impl UnifiedParser for KimiK3UnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.reset_state()
     }
 }
@@ -934,7 +934,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text(text) => Some(text.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1594,7 +1594,7 @@ mod tests {
 
         let raw = parser.reset();
 
-        assert_eq!(raw, "<|close|>resp");
+        assert_eq!(raw.text, "<|close|>resp");
     }
 
     // --- Ordinary marker spellings ------------------------------------------
