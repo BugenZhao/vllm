@@ -12,7 +12,7 @@ use vllm_parser::reasoning::{Qwen3ReasoningParser, ReasoningParserContext};
 use vllm_parser::tool::test_utils::test_tools;
 use vllm_parser::tool::{Qwen3JsonToolParser, ToolParserContext};
 use vllm_parser::unified::{
-    CombinedParser, KimiK3UnifiedParser, UnifiedParser, UnifiedParserOutput,
+    CombinedParser, HarmonyUnifiedParser, KimiK3UnifiedParser, UnifiedParser, UnifiedParserOutput,
 };
 use vllm_text::DecodedLogprobs;
 use vllm_text::output::{DecodedText, TextDecodeOptions, decoded_text_event_stream};
@@ -246,6 +246,24 @@ async fn rows_follow_the_occurrence_each_kind_shows() {
     assert_eq!(off.reasoning, [("Yes".to_string(), vec![])]);
 }
 
+/// A character decoded jointly from several tokens shows with the last of
+/// them. Its delta reports the rows of all of them, also those sampled in
+/// earlier updates, and the same character in reasoning keeps its own.
+#[tokio::test]
+async fn a_jointly_decoded_character_reports_the_rows_of_all_its_tokens() {
+    // `你` is three byte tokens: 0 to 2 in reasoning, 4 to 6 in the answer.
+    let mut token_ids = encode("你");
+    token_ids.push(THINK_END_ID);
+    token_ids.extend(encode("你"));
+    token_ids.push(EOS_ID);
+
+    // The straddling updates split both characters.
+    let reported = report_qwen3(&token_ids, &[1, 5]).await;
+
+    assert_eq!(reported.reasoning, [("你".to_string(), vec![0, 1, 2])]);
+    assert_eq!(reported.answer, [("你".to_string(), vec![4, 5, 6])]);
+}
+
 /// A newline the tool parser holds as a possible call opener keeps its row
 /// when ordinary text or the end of the output releases it, and loses it with
 /// the framing when a call follows; text on both sides of the call keeps its
@@ -401,6 +419,56 @@ async fn replayed_kimi_k3_text_carries_no_rows() {
 
     assert_eq!(reported.reasoning, [("Hi.".to_string(), vec![0, 1, 2])]);
     assert_eq!(reported.answer, [("Hi.".to_string(), vec![])]);
+}
+
+/// Harmony joins the messages of a channel with a newline no token spelled.
+/// The newline carries no row, and the text on each side keeps the rows of
+/// its own tokens across the framing dropped between them.
+#[tokio::test]
+async fn an_inserted_separator_carries_no_row() {
+    let tokenizer: DynTokenizer = Arc::new(
+        TestTokenizer::new()
+            .with_special_token("<|return|>", 256)
+            .with_special_token("<|channel|>", 257)
+            .with_special_token("<|start|>", 258)
+            .with_special_token("<|end|>", 259)
+            .with_special_token("<|message|>", 260)
+            .with_special_token("<|call|>", 261)
+            .with_special_token("<eos>", EOS_ID),
+    );
+    let mut token_ids = tokenizer
+        .encode(
+            "<|channel|>analysis<|message|>R<|end|>\
+             <|start|>assistant<|channel|>final<|message|>A<|end|>\
+             <|start|>assistant<|channel|>final<|message|>B<|return|>",
+            false,
+        )
+        .unwrap();
+    token_ids.push(EOS_ID);
+    // The headers are lowercase, so each capital is a single position.
+    let position = |byte: u8| token_ids.iter().position(|&id| id == u32::from(byte)).unwrap();
+    let parser = |tokenizer: &DynTokenizer| {
+        let mut parser = HarmonyUnifiedParser::new(&[], tokenizer.clone()).unwrap();
+        parser.initialize(&[]).unwrap();
+        Box::new(parser) as Box<dyn UnifiedParser>
+    };
+
+    let len = token_ids.len();
+    for updates in [vec![len], vec![1; len]] {
+        let run = Run {
+            updates,
+            ..Run::all_at_once(len)
+        };
+        let reported = report(tokenizer.clone(), &token_ids, run.clone(), parser).await;
+        let updates = &run.updates;
+        assert_eq!(reported.reasoning_rows(), [position(b'R')], "{updates:?}");
+        assert_eq!(reported.answer_text(), "A\nB", "{updates:?}");
+        assert_eq!(
+            reported.answer_rows(),
+            [position(b'A'), position(b'B')],
+            "{updates:?}"
+        );
+    }
 }
 
 /// Queued rows after each one-token update of `text` through the decoder,
