@@ -276,7 +276,8 @@ fn chat_top_logprob_entries(
     position.entries.iter().unique_by(|entry| entry.token_id).take(limit)
 }
 
-fn token_bytes(token: &str) -> Vec<u8> {
+/// The `bytes` of a logprob token: its UTF-8 encoding.
+pub fn token_bytes(token: &str) -> Vec<u8> {
     token.as_bytes().to_vec()
 }
 
