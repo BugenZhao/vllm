@@ -560,7 +560,7 @@ fn convert_input(
                 assistant.flush(&mut messages);
                 // The result shows the model a reference to each loaded tool;
                 // the renderer decides how to write them.
-                let tools = tool_names.load(&output.tools, declared)?;
+                let (tools, kept) = tool_names.load(&output.tools, declared)?;
                 let references = tools
                     .iter()
                     .map(|tool| ChatContentPart::tool_reference(&tool.name))
@@ -570,7 +570,7 @@ fn convert_input(
                     tool_call_id: tool_search_call_ids.output(output.call_id, output.id),
                     tools: Some(tools),
                 });
-                loaded_tools.extend(output.tools);
+                loaded_tools.extend(kept);
             }
             ResponseInputItem::Reasoning(reasoning) => {
                 if reasoning.encrypted_content.is_some() {
@@ -1672,6 +1672,89 @@ mod tests {
             undeclared: listed [tool_search, github__open_pr], loaded [jira_search (deferred), github__close_pr], echoed [{"type":"tool_search","execution":"client"},{"type":"namespace","name":"github","description":"GitHub","tools":[{"type":"function","name":"open_pr","parameters":{"type":"object"}}]}]
             additional_tools: listed [tool_search, jira_search (deferred)], loaded [], echoed [{"type":"tool_search","execution":"client"},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true}]
             named tool_search: listed [tool_search], loaded [], echoed [{"type":"tool_search","execution":"client"}]"#]].assert_eq(&lines);
+    }
+
+    /// A named choice resolves among the loaded tools that were kept and are
+    /// not declared: a namespace member skipped because a function already
+    /// took its flat name, or named like a declared function, is no
+    /// candidate, as in Python.
+    #[test]
+    fn tool_choice_ignores_skipped_loaded_tools() {
+        let loaded = tool_search_turn(json!([
+            {"type": "function", "name": "files__edit"},
+            {
+                "type": "namespace",
+                "name": "files",
+                "description": "Files",
+                "tools": [{"type": "custom", "name": "edit"}]
+            }
+        ]));
+        let repo = json!({
+            "type": "namespace",
+            "name": "repo",
+            "description": "Repo",
+            "tools": [{"type": "custom", "name": "edit"}]
+        });
+        let choice = json!({"type": "custom", "name": "edit"});
+
+        let error = prepare_json(json!({
+            "input": loaded,
+            "tools": [tool_search_tool()],
+            "tool_choice": choice,
+        }))
+        .expect_err("no tool named edit is loaded");
+        assert!(
+            matches!(
+                error,
+                ApiError::InvalidRequest {
+                    param: Some("tool_choice"),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        // A namespace member named like a declared function is no candidate
+        // either: the declared function keeps the name.
+        let shadowed = tool_search_turn(json!([
+            {"type": "function", "name": "repo__edit"},
+            repo,
+            {
+                "type": "namespace",
+                "name": "files",
+                "description": "Files",
+                "tools": [{"type": "custom", "name": "edit"}]
+            }
+        ]));
+        let error = prepare_json(json!({
+            "input": shadowed,
+            "tools": [tool_search_tool(), {"type": "function", "name": "files__edit"}],
+            "tool_choice": choice,
+        }))
+        .expect_err("the custom edit tools are skipped or shadowed");
+        assert!(
+            matches!(
+                error,
+                ApiError::InvalidRequest {
+                    param: Some("tool_choice"),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+
+        let prepared = prepare_json(json!({
+            "input": loaded,
+            "tools": [tool_search_tool(), repo],
+            "tool_choice": choice,
+        }))
+        .unwrap();
+        assert_eq!(
+            prepared.chat_request.tool_context.tool_choice,
+            ChatToolChoice::Function {
+                name: "repo__edit".to_string(),
+            }
+        );
     }
 
     /// A request shows the model one `tool_search` function, so a second

@@ -29,6 +29,7 @@ use super::types::{
     ResponseInputItem, ResponsesInput, ResponsesTool, ToolSearchTool,
 };
 use crate::error::{ApiError, bail_invalid_request};
+use crate::routes::openai::utils::types::Function;
 
 const NAMESPACE_TOOL_SEPARATOR: &str = "__";
 
@@ -163,6 +164,28 @@ pub(crate) struct ResponsesToolNames {
     tool_search: bool,
     /// Names the model calls `custom` tools by, namespaced ones flattened.
     custom: HashSet<String>,
+    /// Called name of each tool a `tool_search_output` loaded -> its type and
+    /// namespace. Like Python's `_undeclared_tools`, the first loaded tool of
+    /// a name keeps it: a later loaded tool of another type or namespace is
+    /// skipped, so a call's identity always matches the tool's definition.
+    loaded: HashMap<String, LoadedTool>,
+}
+
+/// What a loaded tool of a called name is, for [`ResponsesToolNames::load`].
+#[derive(Debug, Clone, PartialEq)]
+struct LoadedTool {
+    custom: bool,
+    namespace: Option<String>,
+}
+
+/// How a loaded tool's called name relates to the tools seen before it.
+enum LoadedName {
+    /// The first loaded tool of the name, or a repeat of it.
+    New,
+    /// The name of a declared tool, which keeps its definition.
+    Declared,
+    /// The name of an earlier loaded tool of another type or namespace.
+    Taken,
 }
 
 impl ResponsesToolNames {
@@ -177,19 +200,105 @@ impl ResponsesToolNames {
     /// Convert the tools a `tool_search_output` item loaded like the request
     /// tools, and record their names. A flat name the request already
     /// declares keeps the declared tool's identity, as the declared tool keeps
-    /// its definition.
+    /// its definition. A name loaded earlier as another tool keeps that tool.
+    ///
+    /// Returns the function tools, and the loaded tools a tool choice can
+    /// name: like Python's `_undeclared_tools`, neither skipped tools nor
+    /// tools named like a declared one.
     pub(super) fn load(
         &mut self,
         tools: &[ResponsesTool],
         declared: &[ChatTool],
-    ) -> Result<Vec<ChatTool>, ApiError> {
+    ) -> Result<(Vec<ChatTool>, Vec<ResponsesTool>), ApiError> {
         if tools.iter().any(|tool| matches!(tool, ResponsesTool::ToolSearch(_))) {
             bail_invalid_request!(
                 param = "input",
                 "tool_search_output items cannot load a tool_search tool."
             );
         }
-        Ok(self.convert_tools(tools, declared))
+        // `kept` is converted, so a declared name keeps its declared
+        // identity; `undeclared` is what a tool choice can name.
+        let mut kept = Vec::with_capacity(tools.len());
+        let mut undeclared = Vec::with_capacity(tools.len());
+        for tool in tools {
+            match tool {
+                ResponsesTool::Function(Function { name, .. })
+                | ResponsesTool::Custom(CustomTool { name, .. }) => {
+                    let custom = matches!(tool, ResponsesTool::Custom(_));
+                    match self.classify_loaded(name, custom, None, declared) {
+                        LoadedName::New => {
+                            kept.push(tool.clone());
+                            undeclared.push(tool.clone());
+                        }
+                        LoadedName::Declared => kept.push(tool.clone()),
+                        LoadedName::Taken => {}
+                    }
+                }
+                ResponsesTool::Namespace(namespace) => {
+                    let mut kept_members = Vec::new();
+                    let mut undeclared_members = Vec::new();
+                    for member in &namespace.tools {
+                        let called_name = ToolIdentity {
+                            namespace: Some(&namespace.name),
+                            name: member.name(),
+                        }
+                        .flat_name();
+                        let custom = matches!(member, NamespacedTool::Custom(_));
+                        match self.classify_loaded(
+                            &called_name,
+                            custom,
+                            Some(&namespace.name),
+                            declared,
+                        ) {
+                            LoadedName::New => {
+                                kept_members.push(member.clone());
+                                undeclared_members.push(member.clone());
+                            }
+                            LoadedName::Declared => kept_members.push(member.clone()),
+                            LoadedName::Taken => {}
+                        }
+                    }
+                    for (list, members) in [
+                        (&mut kept, kept_members),
+                        (&mut undeclared, undeclared_members),
+                    ] {
+                        if !members.is_empty() {
+                            list.push(ResponsesTool::Namespace(NamespaceTool {
+                                tools: members,
+                                ..namespace.clone()
+                            }));
+                        }
+                    }
+                }
+                // Hosted tools are skipped by the conversion.
+                _ => kept.push(tool.clone()),
+            }
+        }
+        Ok((self.convert_tools(&kept, declared), undeclared))
+    }
+
+    /// Whether a loaded tool called `called_name` is the first loaded tool of
+    /// that name (or a repeat of it), names a declared tool, or names an
+    /// earlier loaded tool of another type or namespace.
+    fn classify_loaded(
+        &mut self,
+        called_name: &str,
+        custom: bool,
+        namespace: Option<&str>,
+        declared: &[ChatTool],
+    ) -> LoadedName {
+        if declared.iter().any(|tool| tool.name == called_name) {
+            return LoadedName::Declared;
+        }
+        let tool = LoadedTool {
+            custom,
+            namespace: namespace.map(str::to_owned),
+        };
+        if *self.loaded.entry(called_name.to_owned()).or_insert_with(|| tool.clone()) == tool {
+            LoadedName::New
+        } else {
+            LoadedName::Taken
+        }
     }
 
     /// Convert `tools` to function tools, recording the flat names of
@@ -662,7 +771,8 @@ mod tests {
                 }])),
                 &[],
             )
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(loaded[0].name, "files__edit");
         assert!(names.is_custom("files__edit"));
     }
@@ -1046,6 +1156,52 @@ mod tests {
         assert!(names.is_custom("edit"));
     }
 
+    /// Like Python's `_undeclared_tools`, the first loaded tool of a called
+    /// name keeps it: a later one of another type or namespace is skipped, in
+    /// the same search result or a later one, and a repeat is kept.
+    #[test]
+    fn a_loaded_name_keeps_its_first_tool() {
+        let (_, mut names) = ResponsesToolNames::convert(&[]);
+        // Each tool as its name, with `(custom)` for a custom tool's function.
+        let mut load = |tools: Value| {
+            names
+                .load(&request_tools(tools), &[])
+                .unwrap()
+                .0
+                .into_iter()
+                .map(
+                    |tool| match tool.parameters["required"] == json!(["input"]) {
+                        true => format!("{} (custom)", tool.name),
+                        false => tool.name,
+                    },
+                )
+                .collect_vec()
+        };
+        let get_weather = json!({"type": "function", "name": "get_weather"});
+        assert_eq!(
+            load(json!([
+                {"type": "custom", "name": "get_weather"},
+                get_weather,
+                {"type": "function", "name": "gh__open_pr"},
+                namespace("gh", &["open_pr", "close_pr"]),
+            ])),
+            ["get_weather (custom)", "gh__open_pr", "gh__close_pr"]
+        );
+        assert_eq!(
+            load(json!([get_weather, {"type": "custom", "name": "get_weather"}])),
+            ["get_weather (custom)"]
+        );
+        assert!(names.is_custom("get_weather"));
+        assert_eq!(
+            names.decode("gh__open_pr"),
+            ToolIdentity {
+                namespace: None,
+                name: "gh__open_pr"
+            }
+        );
+        assert_eq!(names.decode("gh__close_pr").namespace, Some("gh"));
+    }
+
     /// Loaded namespaced functions report their namespace, unless the request
     /// declares the flat name as a function of its own.
     #[test]
@@ -1061,7 +1217,8 @@ mod tests {
                 ])),
                 &declared_shown,
             )
-            .unwrap();
+            .unwrap()
+            .0;
 
         let loaded_names = loaded.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
         assert_eq!(loaded_names, ["gh__open_pr", "gh__close_pr", "jira_search"]);
