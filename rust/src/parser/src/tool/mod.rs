@@ -100,15 +100,15 @@ pub struct ToolParserOutput {
 
 impl ToolParserOutput {
     /// Append one visible text event if its text is non-empty.
-    pub fn push_text(&mut self, text: DecodedText) {
-        if text.text.is_empty() {
+    pub fn push_text(&mut self, delta: DecodedText) {
+        if delta.text.is_empty() {
             return;
         }
         if let Some(ToolParserEvent::Text(last_text)) = self.events.last_mut() {
-            last_text.append(text);
+            last_text.append(delta);
             return;
         }
-        self.events.push(ToolParserEvent::Text(text));
+        self.events.push(ToolParserEvent::Text(delta));
     }
 
     /// Append the prefix `[0, len)` of `text` as one visible text event if it
@@ -137,7 +137,7 @@ impl ToolParserOutput {
         self.events
             .iter()
             .filter_map(|event| match event {
-                ToolParserEvent::Text(text) => Some(text.text.as_str()),
+                ToolParserEvent::Text(piece) => Some(piece.text.as_str()),
                 ToolParserEvent::ToolCall(_) => None,
             })
             .collect()

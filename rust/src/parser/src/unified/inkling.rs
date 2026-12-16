@@ -618,7 +618,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -628,7 +628,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()

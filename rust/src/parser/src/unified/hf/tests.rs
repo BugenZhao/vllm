@@ -180,7 +180,7 @@ fn message(events: &[UnifiedParserEvent]) -> Value {
     let mut calls: BTreeMap<usize, (String, String)> = BTreeMap::new();
     for event in events {
         match event {
-            UnifiedParserEvent::Text(text) => content.push_str(&text.text),
+            UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
             UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
             UnifiedParserEvent::ToolCall(delta) => {
                 let call = calls.entry(delta.tool_index).or_default();
