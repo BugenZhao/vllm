@@ -7,8 +7,9 @@
 //! reaches a delta on the decoder clock, possibly several updates later and
 //! after the parser held it. A decoded token carries its position among the
 //! sampled tokens, so a delta takes the rows of the tokens whose first byte it
-//! holds. Positions arrive in generation order, so rows up to the highest
-//! position emitted can no longer be taken and are dropped.
+//! holds. Positions arrive in generation order, so the highest position
+//! emitted is a watermark: rows up to it can no longer be taken and are
+//! dropped.
 
 use std::collections::VecDeque;
 
@@ -20,9 +21,11 @@ use vllm_text::{DecodedLogprobs, DecodedPositionLogprobs};
 pub(crate) struct PendingLogprobs {
     /// Position of `rows[0]`.
     base: u32,
-    /// One row per sampled token from `base` on; `None` once taken.
+    /// One slot per sampled token from `base` on. A taken row leaves `None`
+    /// as a tombstone, so the slot of a position stays at `position - base`.
     rows: VecDeque<Option<DecodedPositionLogprobs>>,
-    /// Highest position emitted in a text or reasoning piece so far.
+    /// Watermark for [`Self::trim`]: the highest position emitted in a text or
+    /// reasoning piece so far, `None` before the first piece.
     emitted: Option<u32>,
 }
 
@@ -34,6 +37,7 @@ impl PendingLogprobs {
 
     /// Take the rows of the tokens whose first byte `piece` holds, in
     /// generation order. Zero-width tokens have no text and take nothing.
+    /// Every token of the piece raises the watermark.
     pub(crate) fn take(&mut self, piece: &DecodedText) -> Vec<DecodedPositionLogprobs> {
         let mut rows = Vec::new();
         for attribution in &piece.attributions {
@@ -59,8 +63,14 @@ impl PendingLogprobs {
         rows
     }
 
-    /// Drop the rows up to the highest position emitted so far, which no
-    /// later piece can hold when the parser emits text in generation order.
+    /// Drop the slots up to the watermark: the tombstones, and the rows of
+    /// tokens that showed no text, such as a marker the parser consumed. No
+    /// later piece can hold these positions when the parser emits text in
+    /// generation order.
+    ///
+    /// Call it after an update's pieces are all out, not at each take: within
+    /// one update the combined parser emits the reasoning of an input before
+    /// its content, so a piece can follow one that holds later positions.
     pub(crate) fn trim(&mut self) {
         let Some(emitted) = self.emitted else {
             return;
