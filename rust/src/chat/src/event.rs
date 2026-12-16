@@ -208,8 +208,8 @@ pub enum ChatEvent {
         kind: AssistantBlockKind,
         delta: String,
         /// Number of generated tokens attributed to this delta. Text without
-        /// attributions counts 0: a separator a parser inserts, replayed text,
-        /// or a chunk re-emitted as plain text when the parser fails on it.
+        /// attributions counts 0, such as a separator a parser inserts or
+        /// replayed text.
         token_count: usize,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.

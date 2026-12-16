@@ -1848,8 +1848,14 @@ mod tests {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
-                // A stray text-side count must not pollute reasoning usage.
-                token_count: 0,
+                // The text delta's count must not go into reasoning usage.
+                token_count: 1,
+            }),
+            // Flushes the text chunk with the running counts, before `Done`
+            // replaces them with the final ones.
+            Ok(ChatEvent::LogprobsDelta {
+                logprobs: None,
+                token_ids: vec![22],
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
