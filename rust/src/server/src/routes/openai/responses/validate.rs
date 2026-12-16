@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use super::types::ResponsesRequest;
+use super::types::{ResponseInclude, ResponsesRequest};
 use crate::error::{ApiError, bail_invalid_request};
-
-/// The `include` value that selects the logprobs of the answer's
-/// `output_text` parts.
-pub(super) const INCLUDE_OUTPUT_TEXT_LOGPROBS: &str = "message.output_text.logprobs";
 
 /// The most ranked candidates a client may request per position.
 const MAX_TOP_LOGPROBS: i32 = 20;
@@ -79,9 +75,7 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
     // Encrypted reasoning is an accepted no-op for Codex, which also replays
     // plaintext reasoning items.
     if let Some(include) = &request.include
-        && include.iter().any(|field| {
-            field != INCLUDE_OUTPUT_TEXT_LOGPROBS && field != "reasoning.encrypted_content"
-        })
+        && include.iter().any(|value| matches!(value, ResponseInclude::Unsupported(_)))
     {
         bail_invalid_request!(
             param = "include",
@@ -197,6 +191,24 @@ mod tests {
         request.previous_input_messages = Some(vec![]);
 
         assert!(validate_request(&request).is_ok());
+    }
+
+    #[test]
+    fn include_value_this_frontend_cannot_produce_is_rejected() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hello",
+            "include": ["message.output_text.logprobs", "file_search_call.results"],
+        }))
+        .unwrap();
+        assert_eq!(
+            request.include,
+            Some(vec![
+                ResponseInclude::OutputTextLogprobs,
+                ResponseInclude::Unsupported("file_search_call.results".to_string()),
+            ])
+        );
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, ApiError::InvalidRequest { .. }));
     }
 
     #[test]

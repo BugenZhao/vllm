@@ -110,6 +110,21 @@ pub enum TextVerbosity {
     High,
 }
 
+/// One value of the Responses API `include` list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub enum ResponseInclude {
+    /// The logprobs of the answer's `output_text` parts.
+    #[serde(rename = "message.output_text.logprobs")]
+    OutputTextLogprobs,
+    /// Encrypted reasoning state, which this frontend accepts for Codex and
+    /// never generates.
+    #[serde(rename = "reasoning.encrypted_content")]
+    ReasoningEncryptedContent,
+    /// A value this frontend cannot produce; validation rejects it.
+    #[serde(untagged)]
+    Unsupported(String),
+}
+
 /// Responses API `truncation` strategy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -362,7 +377,7 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub truncation: Option<ResponseTruncation>,
     #[serde(default)]
-    pub include: Option<Vec<String>>,
+    pub include: Option<Vec<ResponseInclude>>,
     #[serde(default)]
     pub presence_penalty: Option<f32>,
     #[serde(default)]

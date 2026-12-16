@@ -26,12 +26,12 @@ use vllm_text::{EffectiveSampling, SamplingParams};
 
 use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
 use super::types::{
-    InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
-    ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
-    ResponseMessageContent, ResponseObject, ResponseTextConfig, ResponseTextFormat,
-    ResponseToolChoice, ResponseToolChoiceObject, ResponseTruncation, ResponseUsage,
-    ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool,
-    ServiceTier,
+    InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInclude,
+    ResponseInputContentPart, ResponseInputItem, ResponseInputReasoning, ResponseInputRole,
+    ResponseItemStatus, ResponseMessageContent, ResponseObject, ResponseTextConfig,
+    ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject, ResponseTruncation,
+    ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesResponse,
+    ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -234,7 +234,7 @@ pub(crate) fn prepare_responses_request(
     let output_text_logprobs = include
         .iter()
         .flatten()
-        .any(|field| field == validate::INCLUDE_OUTPUT_TEXT_LOGPROBS);
+        .any(|value| *value == ResponseInclude::OutputTextLogprobs);
 
     let chat_request = ChatRequest {
         request_id: request_id.clone(),
