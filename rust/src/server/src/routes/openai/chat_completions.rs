@@ -492,9 +492,7 @@ async fn chat_completion_chunk_stream(
                 // The count is per-delta and follows the decoder clock; it is
                 // fed even when the reasoning delta itself is hidden from the
                 // client (`include_reasoning=false`).
-                if matches!(kind, AssistantBlockKind::Reasoning)
-                    && let Some(token_count) = token_count
-                {
+                if matches!(kind, AssistantBlockKind::Reasoning) {
                     continuous_usage.add_reasoning_tokens(token_count);
                 }
                 let include_delta =
@@ -1131,7 +1129,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Text,
                 delta: "hi".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1243,7 +1241,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1313,7 +1311,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1377,13 +1375,13 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::BlockDelta {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1440,7 +1438,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1459,7 +1457,7 @@ mod tests {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1558,7 +1556,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1600,7 +1598,7 @@ mod tests {
                 index: 1,
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: Some(DecodedLogprobs {
@@ -1766,7 +1764,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Text,
                 delta: "hi".to_string(),
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: None,
@@ -1840,7 +1838,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: Some(2),
+                token_count: 2,
             }),
             Ok(ChatEvent::LogprobsDelta {
                 logprobs: None,
@@ -1851,7 +1849,7 @@ mod tests {
                 kind: AssistantBlockKind::Text,
                 delta: "answer".to_string(),
                 // A stray text-side count must not pollute reasoning usage.
-                token_count: None,
+                token_count: 0,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -1931,7 +1929,7 @@ mod tests {
                 index: 0,
                 kind: AssistantBlockKind::Reasoning,
                 delta: "think".to_string(),
-                token_count: Some(2),
+                token_count: 2,
             }),
             Ok(ChatEvent::Done {
                 message: Default::default(),
@@ -2007,7 +2005,7 @@ mod tests {
                     index: 0,
                     kind: AssistantBlockKind::Text,
                     delta: "answer".to_string(),
-                    token_count: None,
+                    token_count: 0,
                 }),
                 Ok(ChatEvent::Done {
                     message: Default::default(),

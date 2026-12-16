@@ -38,8 +38,10 @@ pub(crate) enum AssistantEvent {
     TextDelta {
         kind: AssistantBlockKind,
         delta: String,
-        /// Number of generated tokens attributed to this delta, when available.
-        token_count: Option<usize>,
+        /// Number of generated tokens attributed to this delta. Text without
+        /// attributions counts 0: a separator a parser inserts, replayed text,
+        /// or a chunk re-emitted as plain text when the parser fails on it.
+        token_count: usize,
     },
     /// Per-decoded-update sample metadata: logprobs and/or output token IDs.
     /// Follows the content and tool-call deltas of its update, including
