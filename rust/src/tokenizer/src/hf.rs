@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use fastokens::decoders::Decoder as FastokensDecoder;
+use fastokens::post_processors::ProcessedEncoding;
 use fastokens::{AddedTokenPolicy, Tokenizer as FastokensTokenizer};
 use thiserror_ext::AsReport as _;
 use tokenizers::{
@@ -279,6 +280,38 @@ impl Tokenizer for HuggingFaceTokenizer {
         }
     }
 
+    fn encode_with_special_tokens_mask(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+    ) -> Result<(Vec<u32>, Vec<bool>)> {
+        let (token_ids, mask) = match &self.backend {
+            Backend::Hf { tokenizer, .. } => {
+                let encoding = tokenizer
+                    .encode(text, add_special_tokens)
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
+                (
+                    encoding.get_ids().to_vec(),
+                    encoding.get_special_tokens_mask().to_vec(),
+                )
+            }
+            Backend::Fastokens(t) | Backend::FastokensByteLevel { tokenizer: t, .. } => {
+                let encoding = t
+                    .encode_unpadded::<ProcessedEncoding>(
+                        text,
+                        add_special_tokens,
+                        AddedTokenPolicy::All,
+                    )
+                    .map_err(|error| backend!("encoding failed: {}", error.as_report()))?;
+                (encoding.ids, encoding.special_tokens_mask)
+            }
+        };
+        Ok((
+            token_ids,
+            mask.into_iter().map(|added| added == 1).collect(),
+        ))
+    }
+
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         match &self.backend {
             Backend::Hf { tokenizer: t, .. } => t
@@ -483,6 +516,50 @@ mod tests {
         )
         .expect("write tokenizer");
         path
+    }
+
+    /// The mask comes from the encoding itself, so a BOS the post-processor
+    /// inserts is told apart from the same token written in the text, even
+    /// when the text is nothing else.
+    #[test]
+    fn special_tokens_mask_marks_only_tokens_the_post_processor_inserted() {
+        let dir = tempdir().expect("create temp dir");
+        let mut json = ordinary_test_tokenizer_json(false, true);
+        json["post_processor"] = json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": SPECIAL_TOKEN, "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "pair": [
+                {"SpecialToken": {"id": SPECIAL_TOKEN, "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 1}}
+            ],
+            "special_tokens": {
+                SPECIAL_TOKEN: {"id": SPECIAL_TOKEN, "ids": [257], "tokens": [SPECIAL_TOKEN]}
+            }
+        });
+        let path = write_tokenizer_json(dir.path(), "tokenizer.json", &json);
+        let constructors: [fn(&Path) -> crate::Result<HuggingFaceTokenizer>; 2] = [
+            HuggingFaceTokenizer::new_hf,
+            HuggingFaceTokenizer::new_fastokens,
+        ];
+        for constructor in constructors {
+            let tokenizer = constructor(&path).expect("load tokenizer");
+            let literal = format!("{SPECIAL_TOKEN}{SPECIAL_TOKEN}");
+            assert_eq!(
+                tokenizer.encode_with_special_tokens_mask(&literal, true).unwrap(),
+                (vec![257, 257, 257], vec![true, false, false])
+            );
+            let (token_ids, added) = tokenizer.encode_with_special_tokens_mask("hi", true).unwrap();
+            assert_eq!(token_ids, tokenizer.encode("hi", true).unwrap());
+            assert_eq!(added, [true, false, false]);
+            assert_eq!(
+                tokenizer.encode_with_special_tokens_mask("hi", false).unwrap().1,
+                [false, false]
+            );
+        }
     }
 
     fn assert_ordinary_matches_added_empty(

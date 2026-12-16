@@ -176,7 +176,8 @@ pub fn append_openai_logprobs(mut prefix: LogProbs, suffix: LogProbs) -> LogProb
 }
 
 /// Build the non-stream completions `logprobs` payload from collected text
-/// output.
+/// output, the generated tokens' `text_offset`s starting at
+/// `completion_text_offset`.
 ///
 /// With `echoed_prompt_logprobs`, the returned payload matches Python vLLM's
 /// echoed completions behavior by concatenating prompt and completion logprobs
@@ -184,13 +185,13 @@ pub fn append_openai_logprobs(mut prefix: LogProbs, suffix: LogProbs) -> LogProb
 pub fn collected_logprobs_to_openai(
     collected: &CollectedTextOutput,
     echoed_prompt_logprobs: Option<LogProbs>,
+    completion_text_offset: u32,
     return_tokens_as_token_ids: bool,
 ) -> Result<LogProbs, ApiError> {
-    let completion_start = echoed_prompt_logprobs.as_ref().and_then(text_end_offset).unwrap_or(0);
     let completion_logprobs = match collected.logprobs.as_ref() {
         Some(completion_logprobs) => decoded_logprobs_to_openai(
             completion_logprobs,
-            completion_start,
+            completion_text_offset,
             return_tokens_as_token_ids,
         )?,
         // A request that generated nothing, such as one aborted during

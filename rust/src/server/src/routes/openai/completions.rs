@@ -5,6 +5,7 @@ mod convert;
 mod types;
 mod validate;
 
+use std::ops::Range;
 use std::result::Result;
 use std::sync::Arc;
 
@@ -19,13 +20,15 @@ use thiserror_ext::AsReport as _;
 use tracing::{Instrument as _, debug, error, info};
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::WeightVersionSpan;
-use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
+use vllm_text::tokenizer::{
+    DynTokenizer, TokenAnchor, TokenAttribution, Tokenizer, TokenizerError,
+};
 use vllm_text::{
     DecodedPromptLogprobs, DecodedTextEvent, FinishReason, SampledDelta, TextOutputStream,
     TextOutputStreamExt as _, TextRequest,
 };
 
-use self::convert::{PreparedPrompt, ResponseOptions, prepare_completion_request};
+use self::convert::{Echo, PreparedPrompt, ResponseOptions, prepare_completion_request};
 pub(crate) use self::types::CompletionRequest;
 use super::utils::logprobs::{
     collected_logprobs_to_openai, decoded_logprobs_to_openai, decoded_prompt_logprobs_to_openai,
@@ -266,7 +269,7 @@ impl ChoiceChunk for CompletionSseChunk {
 
 async fn collect_completion(
     stream: impl TextOutputStream,
-    echo: Option<String>,
+    echo: Option<Echo>,
     tokenizer: DynTokenizer,
     request_id: String,
     response_model: String,
@@ -315,22 +318,27 @@ async fn collect_completion(
 
     let logprobs = if requested_logprobs.is_some() {
         let echoed_prompt_logprobs = echo
-            .is_some()
-            .then(|| {
-                echoed_prompt_logprobs_to_openai(
+            .as_ref()
+            .map(|echo| {
+                EchoedPromptLogprobs::new(
                     collected.prompt_logprobs.as_ref(),
                     &collected.prompt_token_ids,
+                    echo,
                     tokenizer.as_ref(),
                     return_tokens_as_token_ids,
                 )
             })
             .transpose()?;
         if prompt_only {
-            echoed_prompt_logprobs
+            echoed_prompt_logprobs.map(|echoed| echoed.logprobs)
         } else {
+            let (prompt_logprobs, completion_text_offset) = echoed_prompt_logprobs
+                .map(|echoed| (echoed.logprobs, echoed.completion_text_offset))
+                .unzip();
             Some(collected_logprobs_to_openai(
                 &collected,
-                echoed_prompt_logprobs,
+                prompt_logprobs,
+                completion_text_offset.unwrap_or(0),
                 return_tokens_as_token_ids,
             )?)
         }
@@ -352,7 +360,7 @@ async fn collect_completion(
     }
     let text = match &echo {
         None => collected.text,
-        Some(prompt) => format!("{prompt}{}", collected.text),
+        Some(echo) => format!("{}{}", echo.text, collected.text),
     };
     let metrics = PerRequestMetrics::from_request(
         enable_per_request_metrics,
@@ -403,7 +411,7 @@ async fn collect_completion(
 #[try_stream]
 async fn completion_chunk_stream(
     stream: impl TextOutputStream,
-    echo: Option<String>,
+    echo: Option<Echo>,
     tokenizer: DynTokenizer,
     request_id: String,
     response_model: String,
@@ -484,26 +492,26 @@ async fn completion_chunk_stream(
             }) => {
                 debug!("completion stream started");
                 continuous_usage.set_prompt_tokens(prompt_token_ids.len());
-                if let Some(prompt) = echo.as_ref() {
-                    // Like Python, the echoed prompt carries its own logprobs, and
-                    // generated tokens continue from the offsets they report.
+                if let Some(echo) = echo.as_ref() {
+                    // Like Python, the echoed prompt carries its own logprobs.
                     let logprobs = requested_logprobs
                         .is_some()
                         .then(|| {
-                            echoed_prompt_logprobs_to_openai(
+                            EchoedPromptLogprobs::new(
                                 prompt_logprobs.as_ref(),
                                 &prompt_token_ids,
+                                echo,
                                 tokenizer.as_ref(),
                                 return_tokens_as_token_ids,
                             )
                         })
                         .transpose();
-                    pending_prompt_chunk = Some(logprobs.map(|logprobs| {
-                        next_text_offset = logprobs
-                            .as_ref()
-                            .and_then(text_end_offset)
-                            .unwrap_or_else(|| text_len(prompt));
-                        let mut chunk = delta_chunk(&envelope, prompt.clone(), logprobs);
+                    pending_prompt_chunk = Some(logprobs.map(|echoed| {
+                        let logprobs = echoed.map(|echoed| {
+                            next_text_offset = echoed.completion_text_offset;
+                            echoed.logprobs
+                        });
+                        let mut chunk = delta_chunk(&envelope, echo.text.clone(), logprobs);
                         if return_token_ids && first_chunk {
                             if let Some(choice) = chunk.choices.first_mut() {
                                 choice.prompt_token_ids = Some(prompt_token_ids.to_vec());
@@ -778,6 +786,45 @@ fn stop_reason_to_json(stop_reason: &StopReason) -> Value {
     serde_json::to_value(stop_reason).expect("StopReason must serialize to JSON")
 }
 
+/// The echoed prompt's `logprobs`, and where the generated tokens'
+/// `text_offset`s continue.
+struct EchoedPromptLogprobs {
+    logprobs: LogProbs,
+    /// The end of the echoed text, which the generated text follows; with
+    /// token-ID strings, the end of the prompt's token strings.
+    completion_text_offset: u32,
+}
+
+impl EchoedPromptLogprobs {
+    /// Like Python, the token strings' `text_offset`s are positions in the
+    /// echoed text (see [`echoed_prompt_text_offsets`]), while token-ID strings
+    /// follow one another.
+    fn new(
+        prompt_logprobs: Option<&DecodedPromptLogprobs>,
+        prompt_token_ids: &[u32],
+        echo: &Echo,
+        tokenizer: &dyn Tokenizer,
+        return_tokens_as_token_ids: bool,
+    ) -> Result<Self, ApiError> {
+        let mut logprobs = echoed_prompt_logprobs_to_openai(
+            prompt_logprobs,
+            prompt_token_ids,
+            tokenizer,
+            return_tokens_as_token_ids,
+        )?;
+        let completion_text_offset = if return_tokens_as_token_ids {
+            text_end_offset(&logprobs).unwrap_or(0)
+        } else {
+            logprobs.text_offset = echoed_prompt_text_offsets(echo, prompt_token_ids, tokenizer)?;
+            text_len(&echo.text)
+        };
+        Ok(Self {
+            logprobs,
+            completion_text_offset,
+        })
+    }
+}
+
 /// Build the echoed prompt's `logprobs`, one entry per prompt token.
 ///
 /// Without prompt logprobs from the engine, every prompt token gets a `null`
@@ -819,6 +866,80 @@ fn echoed_prompt_logprobs_to_openai(
     Ok(logprobs)
 }
 
+/// Each prompt token's `text_offset` in the echoed text.
+///
+/// Like Python, the offsets come from decoding the tokens that spell the echo,
+/// so the tokens of one split character all start where it does. The special
+/// tokens the tokenizer added around a text prompt are not in the echo: those
+/// before the text start at 0, and those after it at the echo's end.
+///
+/// Where a normalizer changed the text's length, the offsets after the change
+/// are positions in the decoded text: unlike Python, which reads the encoding's
+/// source spans there, the tokenizer reports none. No offset passes the echo's
+/// end.
+fn echoed_prompt_text_offsets(
+    echo: &Echo,
+    prompt_token_ids: &[u32],
+    tokenizer: &dyn Tokenizer,
+) -> Result<Vec<u32>, ApiError> {
+    let decode_error = |error: TokenizerError| {
+        server_error!(
+            "failed to decode the echoed prompt: {}",
+            error.to_report_string()
+        )
+    };
+    let echo_len = text_len(&echo.text);
+    let spelling = echo_spelling_tokens(echo, prompt_token_ids, tokenizer)?;
+    // TODO: map the offsets onto the echo where a normalizer changed it, once
+    // the tokenizer reports source spans.
+    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    for &token_id in &prompt_token_ids[spelling.clone()] {
+        decoder.push_token(token_id).map_err(decode_error)?;
+    }
+    let (_, decoded) = decoder.flush(None).map_err(decode_error)?;
+    let char_starts = decoded.text.char_indices().map(|(start, _)| start).collect::<Vec<_>>();
+
+    let mut offsets = vec![0; spelling.start];
+    offsets.extend(
+        decoded.attributions.iter().map(|&TokenAttribution { anchor, .. }| {
+            let (TokenAnchor::Visible { byte_offset } | TokenAnchor::ZeroWidth { byte_offset }) =
+                anchor;
+            let chars = char_starts.partition_point(|&start| start < byte_offset as usize);
+            u32::try_from(chars).unwrap_or(u32::MAX).min(echo_len)
+        }),
+    );
+    offsets.resize(prompt_token_ids.len(), echo_len);
+    Ok(offsets)
+}
+
+/// The range of the prompt tokens that spell the echoed text: all of them,
+/// except the special tokens the tokenizer added around a text prompt. When
+/// the prompt is not the text's encoding, as after truncation, it is the whole
+/// prompt.
+fn echo_spelling_tokens(
+    echo: &Echo,
+    prompt_token_ids: &[u32],
+    tokenizer: &dyn Tokenizer,
+) -> Result<Range<usize>, ApiError> {
+    let whole = 0..prompt_token_ids.len();
+    if !echo.special_tokens_added {
+        return Ok(whole);
+    }
+    let (token_ids, added) =
+        tokenizer.encode_with_special_tokens_mask(&echo.text, true).map_err(|error| {
+            server_error!(
+                "failed to encode the echoed prompt: {}",
+                error.to_report_string()
+            )
+        })?;
+    if token_ids != prompt_token_ids {
+        return Ok(whole);
+    }
+    let start = added.iter().position(|&added| !added).unwrap_or(added.len());
+    let end = added.iter().rposition(|&added| !added).map_or(start, |last| last + 1);
+    Ok(start..end)
+}
+
 fn usage_chunk(
     envelope: &Arc<StreamResponseEnvelope>,
     usage: Usage,
@@ -845,17 +966,28 @@ mod tests {
         DecodedTextEvent, DecodedTokenLogprob, FinishReason, Finished, SampledDelta,
     };
 
+    use serde_json::json;
     use vllm_text::tokenizer::DynTokenizer;
+    use vllm_tokenizer::HuggingFaceTokenizer;
     use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::{
-        ApiError, ApiServerOptions, CompletionSseChunk, CompletionStreamResponse, ResponseOptions,
-        StreamResponseEnvelope, collect_completion, completion_chunk_stream, final_chunk,
+        ApiError, ApiServerOptions, CompletionSseChunk, CompletionStreamResponse, Echo,
+        ResponseOptions, StreamResponseEnvelope, collect_completion, completion_chunk_stream,
+        final_chunk,
     };
 
     /// Byte-level tokenizer in which `9707` spells `Hello`.
     fn test_tokenizer() -> DynTokenizer {
         Arc::new(TestTokenizer::new().with_regular_token("Hello", 9707))
+    }
+
+    /// The echo of `text` with no special tokens added around it.
+    fn text_echo(text: &str) -> Option<Echo> {
+        Some(Echo {
+            text: text.to_string(),
+            special_tokens_added: false,
+        })
     }
 
     fn decoded_delta(
@@ -1454,7 +1586,7 @@ mod tests {
 
         let response = super::collect_completion(
             stream,
-            Some("hello".to_string()),
+            text_echo("hello"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1517,7 +1649,7 @@ mod tests {
 
         let response = super::collect_completion(
             stream,
-            Some("Hello".to_string()),
+            text_echo("Hello"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1593,7 +1725,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("hello".to_string()),
+            text_echo("hello"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1692,7 +1824,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("Hello".to_string()),
+            text_echo("Hello"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1778,7 +1910,7 @@ mod tests {
 
         let response = collect_completion(
             stream,
-            Some(prompt.to_string()),
+            text_echo(prompt),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1830,7 +1962,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("Hi".to_string()),
+            text_echo("Hi"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1896,10 +2028,11 @@ mod tests {
         ]);
 
         // With `return_token_ids`, a token-ID prompt echoes no text, so the
-        // token string can only come from the tokenizer.
+        // token string can only come from the tokenizer, and the generated
+        // text starts the response text.
         let response = collect_completion(
             stream,
-            Some(String::new()),
+            text_echo(""),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -1920,7 +2053,168 @@ mod tests {
         let logprobs = choice.logprobs.as_ref().expect("logprobs");
         assert_eq!(logprobs.tokens, ["Hello", "!"]);
         assert_eq!(logprobs.token_logprobs, [None, Some(-0.5)]);
-        assert_eq!(logprobs.text_offset, [0, 5]);
+        assert_eq!(logprobs.text_offset, [0, 0]);
+    }
+
+    /// A real tokenizer whose pipeline changes the echoed text: it strips
+    /// accents and lowercases, spells every byte as its own token, and adds
+    /// `<s>` and `</s>` around the text.
+    fn normalizing_tokenizer() -> DynTokenizer {
+        let special_token = |id: u32, content: &str| {
+            json!({"id": id, "content": content, "single_word": false, "lstrip": false,
+                   "rstrip": false, "normalized": false, "special": true})
+        };
+        let template_token = |content: &str, ids: [u32; 1]| {
+            (
+                content.to_string(),
+                json!({"id": content, "ids": ids, "tokens": [content]}),
+            )
+        };
+        let tokenizer_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [special_token(256, "<s>"), special_token(257, "</s>")],
+            "normalizer": {
+                "type": "Sequence",
+                "normalizers": [{"type": "StripAccents"}, {"type": "Lowercase"}]
+            },
+            "pre_tokenizer": null,
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "</s>", "type_id": 0}}
+                ],
+                "pair": [
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}}
+                ],
+                "special_tokens": serde_json::Map::from_iter([
+                    template_token("<s>", [256]),
+                    template_token("</s>", [257]),
+                ])
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": true,
+                "ignore_merges": false,
+                "vocab": serde_json::Map::from_iter(
+                    (0..=255_u32).map(|byte| (format!("<0x{byte:02X}>"), json!(byte)))
+                ),
+                "merges": []
+            }
+        });
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, tokenizer_json.to_string()).expect("write tokenizer.json");
+        Arc::new(HuggingFaceTokenizer::new(&path).expect("load tokenizer"))
+    }
+
+    /// Like Python, the echoed prompt's `text_offset`s are positions in the
+    /// echoed text, also where the tokenizer's normalizer changes the text and
+    /// its template adds tokens around it: the added `<s>` and `</s>` take no
+    /// room, spelled ones do, and the generated text starts at the echo's end
+    /// rather than where the decoded prompt tokens end.
+    #[tokio::test]
+    async fn collect_completion_offsets_index_the_echoed_text() {
+        let tokenizer = normalizing_tokenizer();
+        // `X e\u{301}` decodes as `x e`, one character shorter; `é` spans two
+        // byte tokens; a literal U+FFFD decodes like an incomplete character
+        // until the next token; and a spelled `<s>` is the whole text.
+        let cases = [
+            ("X e\u{301}", [0, 0, 1, 2, 4].as_slice()),
+            ("</s>é", [0, 0, 4, 4, 5].as_slice()),
+            ("a\u{FFFD}x", [0, 0, 1, 1, 1, 2, 3].as_slice()),
+            ("<s>", [0, 0, 3].as_slice()),
+        ];
+        for (prompt, prompt_offsets) in cases {
+            let prompt_token_ids = tokenizer.encode(prompt, true).expect("encode prompt");
+            let decoded_token = |token_id: u32| {
+                let token = tokenizer.decode(&[token_id], false).expect("decode token");
+                DecodedTokenLogprob::from_text(token_id, token, -0.1, 1)
+            };
+            let prompt_logprobs = DecodedPromptLogprobs {
+                first_token_id: prompt_token_ids[0],
+                first_token: decoded_token(prompt_token_ids[0]).token,
+                scored_positions: (prompt_token_ids[1..].iter())
+                    .map(|&token_id| DecodedPositionLogprobs {
+                        entries: vec![decoded_token(token_id)],
+                    })
+                    .collect(),
+            };
+            let stream = stream::iter(vec![
+                Ok(DecodedTextEvent::Start {
+                    prompt_token_ids: prompt_token_ids.clone().into(),
+                    prompt_cache_usage: Default::default(),
+                    prompt_logprobs: Some(prompt_logprobs),
+                    prompt_token_id_logprobs: None,
+                }),
+                Ok(decoded_delta(
+                    "!",
+                    vec![b'!'.into()],
+                    Some(DecodedLogprobs {
+                        positions: vec![DecodedPositionLogprobs {
+                            entries: vec![DecodedTokenLogprob::from_text(
+                                b'!'.into(),
+                                "!",
+                                -0.5,
+                                1,
+                            )],
+                        }],
+                    }),
+                    Some(Finished {
+                        usage: vllm_llm::TokenUsage {
+                            prompt_token_count: prompt_token_ids.len(),
+                            output_token_count: 1,
+                            prompt_cache_usage: Default::default(),
+                        },
+                        ..finished_without_output(prompt_token_ids.len(), FinishReason::Length)
+                    }),
+                )),
+            ]);
+
+            let response = collect_completion(
+                stream,
+                Some(Echo {
+                    text: prompt.to_string(),
+                    special_tokens_added: true,
+                }),
+                tokenizer.clone(),
+                "cmpl-1".to_string(),
+                "model".to_string(),
+                1,
+                None,
+                ApiServerOptions::default(),
+                ResponseOptions {
+                    requested_logprobs: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("collect completion");
+
+            let choice = &response.choices[0];
+            assert_eq!(choice.text, format!("{prompt}!"));
+            let logprobs = choice.logprobs.as_ref().expect("logprobs");
+            let generation_offset = prompt.chars().count() as u32;
+            assert_eq!(
+                logprobs.text_offset,
+                [prompt_offsets, &[generation_offset]].concat(),
+                "{prompt:?}: {:?}",
+                logprobs.tokens
+            );
+        }
     }
 
     /// Generated tokens without their requested logprobs are an engine
@@ -1950,7 +2244,7 @@ mod tests {
 
         let error = collect_completion(
             stream,
-            Some("Hi".to_string()),
+            text_echo("Hi"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -2019,13 +2313,13 @@ mod tests {
     async fn completion_chunk_stream_maps_prompt_only_logprobs() {
         let stream = stream::iter(vec![
             Ok(DecodedTextEvent::Start {
-                prompt_token_ids: vec![1, 2].into(),
+                prompt_token_ids: vec![9707, b'!'.into()].into(),
                 prompt_cache_usage: Default::default(),
                 prompt_logprobs: Some(DecodedPromptLogprobs {
-                    first_token_id: 1,
-                    first_token: "he".to_string(),
+                    first_token_id: 9707,
+                    first_token: "Hello".to_string(),
                     scored_positions: vec![DecodedPositionLogprobs {
-                        entries: vec![DecodedTokenLogprob::from_text(2, "llo", -0.2, 1)],
+                        entries: vec![DecodedTokenLogprob::from_text(b'!'.into(), "!", -0.2, 1)],
                     }],
                 }),
                 prompt_token_id_logprobs: None,
@@ -2054,7 +2348,7 @@ mod tests {
 
         let chunks = completion_chunk_stream(
             stream,
-            Some("hello".to_string()),
+            text_echo("Hello!"),
             test_tokenizer(),
             "cmpl-1".to_string(),
             "model".to_string(),
@@ -2075,14 +2369,14 @@ mod tests {
 
         match &chunks[0] {
             CompletionSseChunk::Chunk(chunk) => {
-                assert_eq!(chunk.choices[0].text, "hello");
+                assert_eq!(chunk.choices[0].text, "Hello!");
                 let logprobs = chunk.choices[0].logprobs.as_ref().expect("logprobs");
-                assert_eq!(logprobs.tokens, vec!["he".to_string(), "llo".to_string()]);
+                assert_eq!(logprobs.tokens, vec!["Hello".to_string(), "!".to_string()]);
                 assert_eq!(
                     logprobs.token_logprobs,
                     vec![None, Some(f64::from(-0.2_f32))]
                 );
-                assert_eq!(logprobs.text_offset, vec![0, 2]);
+                assert_eq!(logprobs.text_offset, vec![0, 5]);
             }
             CompletionSseChunk::Usage(_) => panic!("expected prompt chunk"),
         }
