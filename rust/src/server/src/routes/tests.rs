@@ -13401,7 +13401,7 @@ async fn chat_completions_echo_stream_with_prompt_truncation() {
 
 /// Like Python, a streamed echo with `logprobs` reports the prompt tokens'
 /// logprobs with the echoed prompt, and the generated tokens' offsets continue
-/// after the reported prompt tokens rather than after the prompt text.
+/// after the echoed text, or as token-ID strings, after the prompt's ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn completions_echo_stream_reports_prompt_logprobs() {
@@ -13549,6 +13549,111 @@ async fn completions_echo_stream_reports_prompt_logprobs() {
             ]
         };
         assert_eq!(choices, expected, "{text}");
+    }
+}
+
+/// Like Python, an echoed prompt's `text_offset`s are positions in the echoed
+/// text: the BOS the tokenizer adds takes no room there while a BOS spelled in
+/// the prompt does, even as the whole prompt, and the generated tokens start at
+/// the echo's end.
+#[tokio::test]
+async fn completions_echo_offsets_leave_out_the_tokenizer_added_bos() {
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    let cases = [
+        ("hello", vec![0, 0, 1, 2, 3, 4, 5, 6]),
+        ("<bos>hi", vec![0, 0, 5, 6, 7, 8]),
+        ("<bos>", vec![0, 0, 5, 6]),
+    ];
+    for (prompt, expected_offsets) in cases {
+        let prompt_token_ids = [vec![FAKE_BOS_TOKEN_ID], token_ids(prompt)].concat();
+        for stream in [false, true] {
+            let generated = bytes_to_token_ids(b"hi");
+            let expected_prompt_token_ids = prompt_token_ids.clone();
+            // Only the prompt tokens themselves: the test tokenizer cannot
+            // decode the ID after the BOS.
+            let prompt_logprobs = Logprobs {
+                positions: (prompt_token_ids[1..].iter())
+                    .map(|&token_id| PositionLogprobs {
+                        entries: vec![TokenLogprob {
+                            token_id,
+                            logprob: -0.3,
+                            rank: 1,
+                        }],
+                    })
+                    .collect(),
+            };
+            let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+                b"engine-openai",
+                move |request_id| {
+                    RequestBatchOutputs {
+                        outputs: vec![request_output_with_logprobs(
+                            request_id,
+                            generated.clone(),
+                            Some(EngineCoreFinishReason::Length),
+                            None,
+                            Some(sample_logprobs_for_tokens(&generated)),
+                            Some(prompt_logprobs),
+                        )],
+                        ..Default::default()
+                    }
+                    .into()
+                },
+                move |request| {
+                    assert_eq!(
+                        decode_prompt_token_ids(request),
+                        Some(expected_prompt_token_ids)
+                    );
+                },
+                Arc::new(FakeChatBackend::new()),
+            )
+            .await;
+            let mut app = build_router(Arc::new(AppState::new(vec![model.to_string()], chat)));
+            let response = app
+                .call(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": model, "prompt": prompt, "echo": true,
+                                   "logprobs": 0, "max_tokens": 2, "stream": stream})
+                            .to_string(),
+                        ))
+                        .expect("build request"),
+                )
+                .await
+                .expect("call app");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            engine_task.await.expect("mock engine task");
+            let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+            assert_eq!(status, StatusCode::OK, "{text}");
+
+            let choices: Vec<serde_json::Value> = if stream {
+                sse_json_payloads(&text)
+                    .into_iter()
+                    .flat_map(|event| event["choices"].as_array().cloned().unwrap_or_default())
+                    .collect()
+            } else {
+                let response: serde_json::Value =
+                    serde_json::from_str(&text).expect("json response");
+                response["choices"].as_array().cloned().unwrap_or_default()
+            };
+            let echoed: String =
+                choices.iter().filter_map(|choice| choice["text"].as_str()).collect();
+            let offsets: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| choice["logprobs"]["text_offset"].as_array())
+                .flatten()
+                .cloned()
+                .collect();
+            assert_eq!(echoed, format!("{prompt}hi"), "{text}");
+            assert_eq!(
+                json!(offsets),
+                json!(expected_offsets),
+                "stream={stream} {text}"
+            );
+        }
     }
 }
 

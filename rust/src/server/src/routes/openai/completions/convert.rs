@@ -52,7 +52,17 @@ pub(super) struct PreparedPrompt {
     /// Lowered text request for the shared `vllm-text` facade.
     pub text_request: TextRequest,
     /// Prompt text that should be echoed back northbound when `echo=true`.
-    pub echo: Option<String>,
+    pub echo: Option<Echo>,
+}
+
+/// The prompt text a completion echoes with `echo=true`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Echo {
+    pub text: String,
+    /// Whether the tokenizer added special tokens around `text`, as for a text
+    /// prompt encoded with `add_special_tokens`. Those prompt tokens are not
+    /// in the echo.
+    pub special_tokens_added: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -297,14 +307,24 @@ fn completion_echo_text(
     echo: bool,
     return_token_ids: bool,
     processor: &TextRequestProcessor,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<Echo>, ApiError> {
     if !echo {
         return Ok(None);
     }
 
     match &request.prompt {
-        Prompt::Text(prompt) => return Ok(Some(prompt.clone())),
-        Prompt::TokenIds(_) if return_token_ids => return Ok(Some(String::new())),
+        Prompt::Text(prompt) => {
+            return Ok(Some(Echo {
+                text: prompt.clone(),
+                special_tokens_added: request.add_special_tokens,
+            }));
+        }
+        Prompt::TokenIds(_) if return_token_ids => {
+            return Ok(Some(Echo {
+                text: String::new(),
+                special_tokens_added: false,
+            }));
+        }
         Prompt::TokenIds(_) => {}
     }
     // Truncation decides which prompt tokens the engine receives, so apply it
@@ -312,7 +332,7 @@ fn completion_echo_text(
     let token_ids = processor
         .tokenize_in_place(request)
         .map_err(|error| text_request_error("failed to prepare the echoed prompt", error))?;
-    processor.tokenizer().decode(token_ids, false).map(Some).map_err(|error| {
+    let text = processor.tokenizer().decode(token_ids, false).map_err(|error| {
         ApiError::invalid_request(
             format!(
                 "Failed to decode token-ID prompt for echo: {}",
@@ -320,7 +340,11 @@ fn completion_echo_text(
             ),
             Some("prompt"),
         )
-    })
+    })?;
+    Ok(Some(Echo {
+        text,
+        special_tokens_added: false,
+    }))
 }
 
 #[cfg(test)]
@@ -356,7 +380,7 @@ mod tests {
 
         /// The echoed text of a single-prompt request.
         fn echo(&self) -> Option<String> {
-            self.single_prompt().echo.clone()
+            self.single_prompt().echo.as_ref().map(|echo| echo.text.clone())
         }
 
         fn single_prompt(&self) -> &super::PreparedPrompt {
