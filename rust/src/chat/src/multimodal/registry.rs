@@ -9,7 +9,8 @@ use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, Mode
 use super::MmModality;
 
 /// Model-specific multimodal facts: processor specs consulted before the
-/// `llm-multimodal` registry, model type aliases, and default item limits.
+/// `llm-multimodal` registry, model type aliases, default item limits, and
+/// engine names of metadata fields.
 #[derive(Clone, Default)]
 pub struct MultimodalRegistry {
     /// Consulted before the `llm-multimodal` registry, first match in
@@ -20,6 +21,9 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Processor output field → the name the engine's model reads it under, by
+    /// checkpoint `model_type`.
+    metadata_field_names: HashMap<String, HashMap<String, String>>,
 }
 
 impl MultimodalRegistry {
@@ -52,6 +56,21 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
+        self
+    }
+
+    /// Send the per-item metadata the processor outputs as `field` to the
+    /// engine as `engine_field`, kept on CPU, for a checkpoint whose config
+    /// `model_type` is `model_type`. Keyed by `model_type` rather than the
+    /// resolved spec, which may serve several engine models.
+    pub fn rename_metadata_field(
+        &mut self,
+        model_type: &str,
+        field: &str,
+        engine_field: &str,
+    ) -> &mut Self {
+        (self.metadata_field_names.entry(model_type.to_string()).or_default())
+            .insert(field.to_string(), engine_field.to_string());
         self
     }
 
@@ -101,6 +120,18 @@ impl MultimodalRegistry {
     ) -> Option<usize> {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
+    }
+
+    /// The renamed metadata fields of a loaded model, by the processor's name.
+    pub(crate) fn metadata_field_names(
+        &self,
+        metadata: &ModelMetadata<'_>,
+    ) -> HashMap<String, String> {
+        metadata
+            .config_model_type()
+            .and_then(|model_type| self.metadata_field_names.get(model_type))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
