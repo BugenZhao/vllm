@@ -298,6 +298,7 @@ async fn mm_cache_lookups_are_labeled_with_the_engine_sharing_the_cache() {
         admission_limits: Default::default(),
         disable_log_stats: false,
         log_stats_interval: None,
+        compute_nans_in_logits: false,
         custom_histogram_buckets: Default::default(),
         disable_request_id_randomization: false,
         manages_engine: false,

@@ -27,6 +27,7 @@ struct EngineMetrics {
     generation_tokens: U64Counter,
     num_preemptions: U64Counter,
     request_success: RequestSuccessCounters,
+    corrupted_requests: U64Counter,
     spec_decode_num_drafts: U64Counter,
     spec_decode_num_draft_tokens: U64Counter,
     spec_decode_num_accepted_tokens: U64Counter,
@@ -58,6 +59,7 @@ struct CounterSnapshot {
     generation_tokens: u64,
     num_preemptions: u64,
     num_finished_reqs: u64,
+    num_corrupted_reqs: u64,
     spec_decode_num_drafts: u64,
     spec_decode_num_draft_tokens: u64,
     spec_decode_num_accepted_tokens: u64,
@@ -97,10 +99,17 @@ pub(crate) struct StatsLogger {
 }
 
 impl StatsLogger {
-    /// Start the background stats logging task.
-    pub(crate) fn start(model_name: String, engine_indices: Vec<u32>, interval: Duration) -> Self {
+    /// Start the background stats logging task. `compute_nans_in_logits` says
+    /// whether engines compute NaNs in logits, so the line reports corrupted
+    /// requests.
+    pub(crate) fn start(
+        model_name: String,
+        engine_indices: Vec<u32>,
+        interval: Duration,
+        compute_nans_in_logits: bool,
+    ) -> Self {
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            run_stats_logger(model_name, engine_indices, interval).await;
+            run_stats_logger(model_name, engine_indices, interval, compute_nans_in_logits).await;
         }));
         Self { _task: task }
     }
@@ -135,6 +144,7 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                 generation_tokens: m.request.generation_tokens.get_or_create_owned(&el),
                 num_preemptions: m.scheduler.state.num_preemptions.get_or_create_owned(&el),
                 request_success: RequestSuccessCounters::resolve(model_name, engine),
+                corrupted_requests: m.request.corrupted_requests.get_or_create_owned(&el),
                 spec_decode_num_drafts: m.scheduler.spec_decode.num_drafts.get_or_create_owned(&el),
                 spec_decode_num_draft_tokens: m
                     .scheduler
@@ -194,7 +204,12 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
         .collect()
 }
 
-async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval: Duration) {
+async fn run_stats_logger(
+    model_name: String,
+    engine_indices: Vec<u32>,
+    interval: Duration,
+    compute_nans_in_logits: bool,
+) {
     let engines = resolve_engine_metrics(&model_name, &engine_indices);
     let log_prefix = log_prefix(&engine_indices);
 
@@ -255,6 +270,7 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         ] = read_kv_fetch_by_stage(&engines);
         let delta_preemptions = curr.num_preemptions.wrapping_sub(prev.num_preemptions);
         let delta_finished_reqs = curr.num_finished_reqs.wrapping_sub(prev.num_finished_reqs);
+        let delta_corrupted_reqs = curr.num_corrupted_reqs.wrapping_sub(prev.num_corrupted_reqs);
 
         let spec_decoding_log_stats =
             spec_decoding_log_stats(&curr, &prev, elapsed, &raw_log_stats);
@@ -293,25 +309,31 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
             kv_cache_usage * 100.0,
         )
         .unwrap();
-        let hit_rates = [
-            (
-                "Prefix cache",
-                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.prefix_cache)),
-            ),
-            (
-                "External prefix cache",
-                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.external_prefix_cache)),
-            ),
-            (
-                "MM cache",
-                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.mm_cache)),
-            ),
-        ];
-        for (cache, hit_rate) in hit_rates {
+        let write_hit_rate = |msg: &mut String, cache: &str, hit_rate: Option<f64>| {
             if let Some(hit_rate) = hit_rate {
                 write!(msg, ", {cache} hit rate: {hit_rate:.1}%").unwrap();
             }
+        };
+        write_hit_rate(
+            &mut msg,
+            "Prefix cache",
+            CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.prefix_cache)),
+        );
+        // Python places the count between the prefix and external hit rates,
+        // and prints it even when it is zero.
+        if compute_nans_in_logits {
+            write!(msg, ", Corrupted: {delta_corrupted_reqs} reqs").unwrap();
         }
+        write_hit_rate(
+            &mut msg,
+            "External prefix cache",
+            CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.external_prefix_cache)),
+        );
+        write_hit_rate(
+            &mut msg,
+            "MM cache",
+            CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.mm_cache)),
+        );
 
         log_stats_line!("{msg}");
 
@@ -383,6 +405,7 @@ fn read_counters(engines: &[EngineMetrics]) -> CounterSnapshot {
         snap.generation_tokens += e.generation_tokens.get();
         snap.num_preemptions += e.num_preemptions.get();
         snap.num_finished_reqs += e.request_success.total();
+        snap.num_corrupted_reqs += e.corrupted_requests.get();
         snap.spec_decode_num_drafts += e.spec_decode_num_drafts.get();
         snap.spec_decode_num_draft_tokens += e.spec_decode_num_draft_tokens.get();
         snap.spec_decode_num_accepted_tokens += e.spec_decode_num_accepted_tokens.get();
@@ -583,7 +606,11 @@ mod tests {
     }
 
     /// Log one interval with traffic and one without, 10 s each.
-    async fn log_two_intervals(model_name: &str, engine_indices: &[u32]) -> String {
+    async fn log_two_intervals(
+        model_name: &str,
+        engine_indices: &[u32],
+        compute_nans_in_logits: bool,
+    ) -> String {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer({
@@ -616,6 +643,21 @@ mod tests {
                     .prefix_cache
                     .record(&cache_stats(4), Some(&cache_stats(2)));
                 METRICS.mm_cache.resolve(model_name, engine).record(4, 3);
+                // Two requests finished, one of them with NaNs in its logits.
+                let labels = EngineLabels {
+                    model_name: model_name.to_string(),
+                    engine,
+                };
+                METRICS.request.corrupted_requests.get_or_create(&labels).inc();
+                METRICS
+                    .request
+                    .request_success
+                    .get_or_create(&FinishedReasonLabels {
+                        model_name: model_name.to_string(),
+                        engine,
+                        finished_reason: "stop",
+                    })
+                    .inc_by(2);
             }
             for engine in &engines {
                 engine.prompt_tokens_computed.inc_by(1000);
@@ -638,6 +680,7 @@ mod tests {
                 model_name.to_string(),
                 engine_indices.to_vec(),
                 Duration::from_secs(10),
+                compute_nans_in_logits,
             ) => unreachable!("the stats logger runs until it is aborted"),
             _ = traffic => {}
         }
@@ -649,20 +692,29 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stats_lines_are_worded_like_python() {
         expect![[r#"
-            Engine 003: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            Engine 003: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 2 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
             Engine 003: MFU: 2.0 TF/s/device 0.0 GB/s/device
-            Engine 003: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-one-engine", &[3]).await);
+            Engine 003: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-one-engine", &[3], false).await);
         expect![[r#"
-            2 Engines Aggregated: Avg prompt throughput: 200.0 tokens/s, Avg generation throughput: 41.0 tokens/s, Running: 4 reqs, Waiting: 2 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            2 Engines Aggregated: Avg prompt throughput: 200.0 tokens/s, Avg generation throughput: 41.0 tokens/s, Running: 4 reqs, Waiting: 2 reqs, Finished: 4 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
             2 Engines Aggregated: MFU: 2.0 TF/s/device 0.0 GB/s/device
-            2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-two-engines", &[0, 1]).await);
+            2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-two-engines", &[0, 1], false).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_lines_count_corrupted_requests_when_engines_compute_nans() {
+        expect![[r#"
+            2 Engines Aggregated: Avg prompt throughput: 200.0 tokens/s, Avg generation throughput: 41.0 tokens/s, Running: 4 reqs, Waiting: 2 reqs, Finished: 4 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, Corrupted: 2 reqs, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            2 Engines Aggregated: MFU: 2.0 TF/s/device 0.0 GB/s/device
+            2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, Corrupted: 0 reqs, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]]
+            .assert_eq(&log_two_intervals("stats-lines-corrupted-requests", &[0, 1], true).await);
     }
 
     #[tokio::test]
     async fn stats_logger_runs_with_zero_interval() {
         let result = tokio::time::timeout(
             Duration::from_millis(20),
-            run_stats_logger("model".to_string(), Vec::new(), Duration::ZERO),
+            run_stats_logger("model".to_string(), Vec::new(), Duration::ZERO, false),
         )
         .await;
         assert!(result.is_err(), "the stats logger runs until it is aborted");

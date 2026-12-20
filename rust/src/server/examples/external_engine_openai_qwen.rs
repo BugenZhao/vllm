@@ -115,6 +115,7 @@ async fn main() -> Result<()> {
         admission_limits: Default::default(),
         disable_log_stats: false,
         log_stats_interval: Some(Duration::from_secs(10)),
+        compute_nans_in_logits: false,
         custom_histogram_buckets: Default::default(),
         disable_request_id_randomization: false,
         manages_engine: false,

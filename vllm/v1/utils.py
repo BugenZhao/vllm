@@ -285,6 +285,8 @@ _RUST_FRONTEND_ENV_ARGS = {
     "api_key": "VLLM_API_KEY",
     "max_tokenize_tokens": "VLLM_MAX_TOKENIZE_TOKENS",
     "log_stats_interval": "VLLM_LOG_STATS_INTERVAL",
+    "compute_nans_in_logits": "VLLM_COMPUTE_NANS_IN_LOGITS",
+    "raise_on_logit_nans": "VLLM_RAISE_ON_LOGIT_NANS",
     "disable_request_id_randomization": "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION",
     "http_max_request_body_size": "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
     "server_dev_mode": "VLLM_SERVER_DEV_MODE",

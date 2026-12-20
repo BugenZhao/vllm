@@ -502,6 +502,8 @@ fn serve_args_forward_python_flags_with_separator() {
                             {},
                         ),
                         log_stats_interval: None,
+                        compute_nans_in_logits: false,
+                        raise_on_logit_nans: false,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
                         http_max_request_body_size: None,
@@ -1427,6 +1429,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         config.engine_core.log_stats_interval,
         Some(Duration::from_secs(10))
     );
+    assert!(!config.engine_core.compute_nans_in_logits);
     assert!(!config.engine_core.disable_request_id_randomization);
     assert!(!config.server.api_server_options.skip_model_name_validation);
     assert_eq!(
@@ -1434,7 +1437,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         Some(32 * 1024 * 1024)
     );
 
-    // Set through `VLLM_LOG_STATS_INTERVAL`,
+    // Set through `VLLM_LOG_STATS_INTERVAL`, `VLLM_COMPUTE_NANS_IN_LOGITS`,
     // `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`,
     // `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`,
     // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`,
@@ -1444,6 +1447,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     let config = parse(&[
         "--log-stats-interval",
         "2.5",
+        "--compute-nans-in-logits",
+        "1",
         "--disable-request-id-randomization",
         "1",
         "--keep-alive-on-engine-death",
@@ -1470,6 +1475,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         config.engine_core.log_stats_interval,
         Some(Duration::from_millis(2500))
     );
+    assert!(config.engine_core.compute_nans_in_logits);
     assert!(config.engine_core.disable_request_id_randomization);
     assert!(config.server.api_server_options.skip_model_name_validation);
     assert_eq!(
@@ -1492,6 +1498,14 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         config.server.api_server_options.request_body_limit_bytes,
         None
     );
+    // Like `vllm.envs`, raising on NaNs in logits implies computing them.
+    let config = parse(&[
+        "--compute-nans-in-logits",
+        "0",
+        "--raise-on-logit-nans",
+        "1",
+    ]);
+    assert!(config.engine_core.compute_nans_in_logits);
 
     for invalid in [
         ["--http-max-request-body-size", "32MiB"],
@@ -1516,6 +1530,8 @@ fn args_json_reads_env_only_settings() {
 
     let args = parse("").unwrap();
     assert_eq!(args.log_stats_interval(), Some(Duration::from_secs(10)));
+    assert!(!args.compute_nans_in_logits);
+    assert!(!args.raise_on_logit_nans);
     assert!(!args.disable_request_id_randomization);
     assert!(!args.keep_alive_on_engine_death);
     assert!(!args.api_server_options().skip_model_name_validation);
@@ -1529,7 +1545,8 @@ fn args_json_reads_env_only_settings() {
     );
 
     let args = parse(
-        r#","log_stats_interval":0.5,"disable_request_id_randomization":true,
+        r#","log_stats_interval":0.5,"compute_nans_in_logits":true,
+        "raise_on_logit_nans":true,"disable_request_id_randomization":true,
         "keep_alive_on_engine_death":true,"http_max_request_body_size":1048576,
         "skip_model_name_validation":true,"server_dev_mode":true,
         "allow_runtime_lora_updating":true,"max_n_sequences":8,
@@ -1537,6 +1554,8 @@ fn args_json_reads_env_only_settings() {
     )
     .unwrap();
     assert_eq!(args.log_stats_interval(), Some(Duration::from_millis(500)));
+    assert!(args.compute_nans_in_logits);
+    assert!(args.raise_on_logit_nans);
     assert!(args.disable_request_id_randomization);
     assert!(args.keep_alive_on_engine_death);
     assert!(args.api_server_options().skip_model_name_validation);
@@ -4478,6 +4497,8 @@ fn serve_args_accept_handshake_aliases() {
                             {},
                         ),
                         log_stats_interval: None,
+                        compute_nans_in_logits: false,
+                        raise_on_logit_nans: false,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
                         http_max_request_body_size: None,
@@ -4919,6 +4940,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 log_stats_interval: Some(
                     10s,
                 ),
+                compute_nans_in_logits: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
@@ -5082,6 +5104,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 log_stats_interval: Some(
                     10s,
                 ),
+                compute_nans_in_logits: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
@@ -5355,6 +5378,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 log_stats_interval: Some(
                     10s,
                 ),
+                compute_nans_in_logits: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),

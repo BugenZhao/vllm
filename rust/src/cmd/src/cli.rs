@@ -805,6 +805,36 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub log_stats_interval: Option<LogStatsInterval>,
 
+    /// Report requests with NaNs in their logits in the periodic engine
+    /// statistics log, for engines run with `VLLM_COMPUTE_NANS_IN_LOGITS`,
+    /// which makes them compute NaNs. Like Python, it is set only through
+    /// that variable; it changes frontend reporting only, not the engines.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_COMPUTE_NANS_IN_LOGITS",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub compute_nans_in_logits: bool,
+
+    /// Report corrupted requests as above for engines run with
+    /// `VLLM_RAISE_ON_LOGIT_NANS`, which raises on NaNs in logits and so also
+    /// computes them. Like Python, it is set only through that variable; it
+    /// changes frontend reporting only, not the engines.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_RAISE_ON_LOGIT_NANS",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub raise_on_logit_nans: bool,
+
     /// Keep external request IDs as engine-core request IDs instead of adding
     /// a random suffix. Like Python, it is set only through the deprecated
     /// `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`.
@@ -1242,6 +1272,8 @@ impl SharedRuntimeArgs {
             admission_limits: self.admission_limits(),
             disable_log_stats: self.disable_log_stats,
             log_stats_interval: self.log_stats_interval(),
+            // `vllm.envs` turns NaN computation on for either variable.
+            compute_nans_in_logits: self.compute_nans_in_logits || self.raise_on_logit_nans,
             custom_histogram_buckets: self.custom_histogram_buckets.clone(),
             disable_request_id_randomization: self.disable_request_id_randomization,
             manages_engine,
