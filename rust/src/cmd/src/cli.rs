@@ -822,15 +822,24 @@ pub struct SharedRuntimeArgs {
     /// Keep the API server running after the engine becomes permanently
     /// unhealthy. Replaces the deprecated
     /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
+    #[arg(long, default_missing_value = "true", num_args = 0..=1)]
+    #[serde(default)]
+    pub keep_alive_on_engine_death: bool,
+
+    /// The deprecated `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`, an integer as for
+    /// Python. Like Python, it turns keep-alive on even when
+    /// `--keep-alive-on-engine-death` is off; the Python launcher folds it into
+    /// that flag in `--args-json`.
     #[arg(
         long,
+        hide = true,
         env = "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         action = ArgAction::Set,
         value_parser = parse_int_flag,
         default_value = "0"
     )]
-    #[serde(default)]
-    pub keep_alive_on_engine_death: bool,
+    #[serde(skip)]
+    keep_alive_on_engine_death_env: bool,
 
     /// Maximum size in bytes of an HTTP request body and of a gRPC request
     /// message (default 32 MiB); `0` removes the limit, like the Python
@@ -1221,7 +1230,8 @@ impl SharedRuntimeArgs {
             root_path: self.root_path.clone().filter(|root_path| !root_path.is_empty()),
             api_keys: self.api_key.clone(),
             shutdown_timeout: self.shutdown_timeout(),
-            keep_alive_on_engine_death: self.keep_alive_on_engine_death,
+            keep_alive_on_engine_death: self.keep_alive_on_engine_death
+                || self.keep_alive_on_engine_death_env,
             keep_alive_timeout: self.keep_alive_timeout(),
         }
     }

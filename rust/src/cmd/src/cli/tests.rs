@@ -504,6 +504,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         log_stats_interval: None,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
+                        keep_alive_on_engine_death_env: false,
                         http_max_request_body_size: None,
                         skip_model_name_validation: false,
                         server_dev_mode: false,
@@ -660,6 +661,7 @@ fn serve_args_accept_python_bool_flag_inverses() {
         "--no-data-parallel-external-lb",
         "--no-enforce-eager",
         "--disable-ssl-refresh",
+        "--no-keep-alive-on-engine-death",
         "--no-enable-flash-late-interaction",
         "--no-hf-token",
     ])
@@ -675,6 +677,7 @@ fn serve_args_accept_python_bool_flag_inverses() {
     assert_eq!(args.runtime.log_error_stack, Some(false));
     assert!(!args.runtime.disable_access_log);
     assert!(!args.runtime.ssl.enable_ssl_refresh);
+    assert!(!args.runtime.keep_alive_on_engine_death);
     assert_eq!(args.runtime.enable_scale_out, Some(false));
     // Undeclared flags, and the off spellings of flags the frontend does not
     // implement, go to Python unchanged.
@@ -1446,7 +1449,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         "2.5",
         "--disable-request-id-randomization",
         "1",
-        "--keep-alive-on-engine-death",
+        "--keep-alive-on-engine-death-env",
         "2",
         "--http-max-request-body-size",
         "1048576",
@@ -1487,6 +1490,17 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     assert!(!config.server.api_server_options.allow_runtime_lora_updating);
     let config = parse(&["--skip-model-name-validation"]);
     assert!(config.server.api_server_options.skip_model_name_validation);
+    // Like Python's boolean flag, it also takes no value.
+    let config = parse(&["--keep-alive-on-engine-death"]);
+    assert!(config.server.keep_alive_on_engine_death);
+    // Like Python, the deprecated variable turns keep-alive on even when the
+    // flag is off.
+    let config = parse(&[
+        "--no-keep-alive-on-engine-death",
+        "--keep-alive-on-engine-death-env",
+        "1",
+    ]);
+    assert!(config.server.keep_alive_on_engine_death);
     let config = parse(&["--http-max-request-body-size", "0"]);
     assert_eq!(
         config.server.api_server_options.request_body_limit_bytes,
@@ -1497,6 +1511,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         ["--http-max-request-body-size", "32MiB"],
         // Python's `int()` fails startup on a non-integer dev mode.
         ["--server-dev-mode", "true"],
+        ["--keep-alive-on-engine-death-env", "true"],
         ["--max-n-sequences", "1e3"],
         ["--max-completion-prompts", "1024.0"],
     ] {
@@ -4480,6 +4495,7 @@ fn serve_args_accept_handshake_aliases() {
                         log_stats_interval: None,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
+                        keep_alive_on_engine_death_env: false,
                         http_max_request_body_size: None,
                         skip_model_name_validation: false,
                         server_dev_mode: false,
