@@ -21,7 +21,10 @@ from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
 from vllm.entrypoints.launchers.frontend_selection import select_frontend
-from vllm.entrypoints.launchers.launcher import create_server_socket
+from vllm.entrypoints.launchers.launcher import (
+    _ENGINE_TEARDOWN_S,
+    create_server_socket,
+)
 from vllm.logger import init_logger
 from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
@@ -489,7 +492,12 @@ def run_multi_api_server(args: argparse.Namespace):
                 deadline if deadline is None else max(deadline - time.monotonic(), 0.0)
             )
 
-        api_server_manager.shutdown(timeout=timeout)
+        frontend_timeout = timeout
+        if rust_frontend_path and timeout:
+            # vllm-rs aborts what is left at the drain deadline and keeps
+            # serving for `_ENGINE_TEARDOWN_S` so those aborts reach clients.
+            frontend_timeout = timeout + _ENGINE_TEARDOWN_S
+        api_server_manager.shutdown(timeout=frontend_timeout)
         if local_engine_manager:
             local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
         if coordinator:
