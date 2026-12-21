@@ -47,7 +47,7 @@ pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server as TonicServer;
 use tonic_health::server::health_reporter;
@@ -564,10 +564,16 @@ async fn serve(
             // Abort the requests still running so their clients get
             // `finish_reason: "abort"`, as the Python frontend does. The
             // strong reference is dropped at the end of this block.
+            // The abort is bounded too: a wedged engine must not keep the
+            // servers up past the grace.
             if let Some(state) = weak_state.upgrade() {
                 info!("drain deadline elapsed; aborting in-flight requests");
-                if let Err(error) = state.chat.abort(&[]).await {
-                    warn!(%error, "failed to abort in-flight requests at the drain deadline");
+                match timeout_at(abort_at, state.chat.abort(&[])).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(%error, "failed to abort in-flight requests at the drain deadline");
+                    }
+                    Err(_) => warn!("aborting in-flight requests did not finish within the grace"),
                 }
             }
             sleep_until(abort_at).await;

@@ -46,6 +46,10 @@ struct TestLlm {
     entered: Arc<Notify>,
     /// Whether `abort` was called for every request (no request ids).
     aborted_all: Arc<AtomicBool>,
+    /// Whether `abort` never returns, like an engine that stopped reading.
+    abort_hangs: bool,
+    /// Whether `abort` was called.
+    abort_called: Arc<AtomicBool>,
 }
 
 impl TestLlm {
@@ -83,6 +87,8 @@ impl TestLlm {
             aborted,
             entered: Arc::new(Notify::new()),
             aborted_all: Arc::new(AtomicBool::new(false)),
+            abort_hangs: false,
+            abort_called: Arc::new(AtomicBool::new(false)),
         };
         (llm, shut_down)
     }
@@ -128,6 +134,10 @@ impl Llm for TestLlm {
     }
 
     async fn abort(&self, external_ids: &[String]) -> vllm_llm::Result<()> {
+        self.abort_called.store(true, Ordering::SeqCst);
+        if self.abort_hangs {
+            std::future::pending::<()>().await;
+        }
         if let Some(aborted) = &self.aborted {
             self.aborted_all.store(external_ids.is_empty(), Ordering::SeqCst);
             aborted.notify_one();
@@ -338,6 +348,49 @@ async fn drain_deadline_aborts_in_flight_requests() {
         .expect("the server stops once the request ends, before the grace ends")
         .expect("join server")
         .expect("serve");
+}
+
+/// An abort that never returns still lets the server stop once the abort
+/// grace ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_deadline_stops_server_when_abort_hangs() {
+    let model_dir = tempfile::tempdir().expect("create temp dir");
+    std::fs::write(
+        model_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )
+    .expect("write config.json");
+    let socket = model_dir.path().join("server.sock");
+    let mut config = server_config(model_dir.path(), &socket);
+    config.shutdown_timeout = Duration::from_millis(300);
+    let (mut llm, _) = TestLlm::build(Some(Arc::new(Notify::new())));
+    llm.abort_hangs = true;
+    let entered = llm.entered.clone();
+    let abort_called = llm.abort_called.clone();
+    let shutdown = CancellationToken::new();
+    let server = tokio::spawn(
+        Server::new(
+            config,
+            LlmSource::Provided(Box::new(llm)),
+            crate::builtin_registry(),
+        )
+        .serve(shutdown.clone()),
+    );
+
+    assert_eq!(status_over_unix(&socket, "GET", "/health", "").await, 200);
+    let _request = tokio::spawn({
+        let socket = socket.clone();
+        async move { status_over_unix(&socket, "GET", "/health_generate", "").await }
+    });
+    entered.notified().await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the server stops once the abort grace ends")
+        .expect("join server")
+        .expect("serve");
+    assert!(abort_called.load(Ordering::SeqCst));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
