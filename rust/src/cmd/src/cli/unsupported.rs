@@ -324,14 +324,6 @@ pub struct EngineUnsupportedArgs {
     /// It makes sense to set this only if `--otlp-traces-endpoint` is set.
     #[arg(long)]
     pub collect_detailed_traces: Option<Unsupported>,
-
-    /// Log aggregate rather than per-engine statistics when using data
-    /// parallelism.
-    ///
-    /// Accepted as a no-op: the Rust frontend's periodic stats line always
-    /// aggregates across engines.
-    #[arg(long, default_missing_value = "true", num_args = 0..=1, hide = true)]
-    pub aggregate_engine_logging: Option<Noop>,
 }
 
 /// Frontend-owned Python OpenAI server arguments that `vllm-rs` recognizes but

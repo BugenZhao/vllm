@@ -787,6 +787,12 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub disable_log_stats: bool,
 
+    /// Log aggregate rather than per-engine statistics when using data
+    /// parallelism.
+    #[arg(long)]
+    #[serde(default)]
+    pub aggregate_engine_logging: bool,
+
     /// Custom Prometheus histogram bucket boundaries, as a JSON mapping from
     /// bucket-family key to a list of strictly increasing, positive, finite
     /// upper bounds. When a family key is present, its list replaces the
@@ -1274,6 +1280,7 @@ impl SharedRuntimeArgs {
             log_stats_interval: self.log_stats_interval(),
             // `vllm.envs` turns NaN computation on for either variable.
             compute_nans_in_logits: self.compute_nans_in_logits || self.raise_on_logit_nans,
+            aggregate_engine_logging: self.aggregate_engine_logging,
             custom_histogram_buckets: self.custom_histogram_buckets.clone(),
             disable_request_id_randomization: self.disable_request_id_randomization,
             manages_engine,

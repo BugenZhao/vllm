@@ -498,6 +498,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        aggregate_engine_logging: false,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -3371,7 +3372,6 @@ fn noop_args_are_accepted() {
         "Qwen/Qwen3-0.6B",
         "--disable-fastapi-docs",
         "--enable-offline-docs",
-        "--aggregate-engine-logging",
         "--uvicorn-log-level",
         "debug",
     ])
@@ -3387,9 +3387,58 @@ fn noop_args_are_accepted() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"aggregate_engine_logging":true,"uvicorn_log_level":"debug"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"uvicorn_log_level":"debug"}"#,
     ])
     .expect("no-op fields are accepted");
+}
+
+/// `--aggregate-engine-logging` reaches the frontend config on both the
+/// `vllm-rs serve` and the `--args-json` paths.
+#[test]
+fn aggregate_engine_logging_reaches_frontend_config() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--aggregate-engine-logging",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let serve_config =
+        args.to_engine_core_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    assert!(serve_config.aggregate_engine_logging);
+
+    let frontend_config = |args_json: &str| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            args_json,
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        args.into_config().unwrap()
+    };
+    assert!(
+        frontend_config(r#"{"model_tag":"Qwen/Qwen3-0.6B","aggregate_engine_logging":true}"#)
+            .engine_core
+            .aggregate_engine_logging
+    );
+    assert!(
+        !frontend_config(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#)
+            .engine_core
+            .aggregate_engine_logging
+    );
 }
 
 /// `--custom-histogram-buckets` reaches the frontend config on both the
@@ -4493,6 +4542,7 @@ fn serve_args_accept_handshake_aliases() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        aggregate_engine_logging: false,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
@@ -4941,6 +4991,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     10s,
                 ),
                 compute_nans_in_logits: false,
+                aggregate_engine_logging: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
@@ -5105,6 +5156,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     10s,
                 ),
                 compute_nans_in_logits: false,
+                aggregate_engine_logging: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
@@ -5379,6 +5431,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     10s,
                 ),
                 compute_nans_in_logits: false,
+                aggregate_engine_logging: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),

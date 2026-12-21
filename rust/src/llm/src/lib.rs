@@ -36,6 +36,7 @@ pub use aux_output::AuxOutputRows;
 pub use encode::{EncodeOutput, EncodeRequest, PoolingOutput, PoolingParams};
 pub use error::{Error, Result};
 pub use fingerprint::LlmFingerprint;
+pub use log_stats::StatsLogOptions;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
@@ -228,20 +229,14 @@ impl EngineCoreLlm {
     }
 
     /// Enable periodic stats logging at the given interval, or disable it with
-    /// `None`. A zero interval logs as often as the timer allows. When the
-    /// engines compute NaNs in logits (`VLLM_COMPUTE_NANS_IN_LOGITS`), the log
-    /// also reports corrupted requests.
-    pub fn with_log_stats(
-        mut self,
-        interval: Option<Duration>,
-        compute_nans_in_logits: bool,
-    ) -> Self {
+    /// `None`. A zero interval logs as often as the timer allows.
+    pub fn with_log_stats(mut self, interval: Option<Duration>, options: StatsLogOptions) -> Self {
         self.stats_logger = interval.map(|interval| {
             StatsLogger::start(
                 self.client.model_name().to_string(),
                 self.client.engine_indices(),
                 interval,
-                compute_nans_in_logits,
+                options,
             )
         });
         self
