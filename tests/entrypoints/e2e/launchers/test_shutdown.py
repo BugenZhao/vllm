@@ -500,9 +500,6 @@ async def test_wait_timeout_with_short_duration():
         await _assert_children_cleaned_up(child_pids)
 
 
-@pytest.mark.skip_rust_frontend(
-    "closes in-flight connections at the drain deadline instead of returning aborts"
-)
 @pytest.mark.asyncio
 async def test_wait_timeout_aborts_requests_past_deadline():
     """Verify a request still running at the drain deadline ends with
