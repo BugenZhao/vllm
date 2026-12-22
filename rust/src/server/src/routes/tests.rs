@@ -4867,7 +4867,7 @@ async fn version_returns_engine_vllm_version() {
         json,
         json!({
             "version": "test-vllm-version",
-            "rust_frontend_version": vllm_build_info::VERSION,
+            "rust_frontend_version": vllm_build_info::version(),
         })
     );
 }
@@ -7675,10 +7675,10 @@ async fn render_fetches_loopback_media_host_only_when_listed() {
 async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     use base64::Engine as _;
 
-    // Not the default `.tmp` prefix: `sanitize_message`'s file-path pattern
-    // stops at a dotted directory, so under a `TMPDIR` outside the system
-    // roots it knows (such as `/dev/shm`) the file name would show.
-    let dir = tempfile::Builder::new().prefix("render").tempdir().unwrap();
+    // A leading dot in a path segment, as in `tempdir()`'s `.tmp` prefix,
+    // keeps `sanitize_message` from matching the path outside its listed
+    // roots (with `TMPDIR=/build`, say).
+    let dir = tempfile::Builder::new().prefix("media").tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let root = base.join("media");
     fs::create_dir(&root).unwrap();
@@ -14493,11 +14493,10 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     )]
     .into_iter()
     .collect();
-    let replacement = Arc::new(PromptReplacement::repeated(
+    let replacement = Arc::new(PromptReplacement::sequence(
         Modality::Image,
         "<image>",
-        1,
-        2,
+        vec![1; 2],
     ));
     let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
@@ -18027,7 +18026,7 @@ async fn access_log_disabled_logs_nothing() {
     assert_eq!(lines, Vec::<String>::new());
 }
 
-/// Captures the `--log-error-stack` events as `LEVEL field=value ...`.
+/// Captures the server's ERROR events as `LEVEL field=value ...`.
 #[derive(Clone, Default)]
 struct ErrorLogCapture(Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -18037,7 +18036,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() != "vllm_server::middleware::error_log" {
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::ERROR
+            || !metadata.target().starts_with("vllm_server::")
+        {
             return;
         }
         let mut line = event.metadata().level().to_string();
@@ -18087,6 +18089,13 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .header("content-type", "application/json")
             .body(Body::from("{not json"))
             .expect("build request"),
+        // A message with a path, which only the unsanitized copy keeps.
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"/mnt/models/missing","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -18106,6 +18115,7 @@ async fn log_error_stack_logs_error_responses() {
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
             "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=404 error_type=\"NotFoundError\" error=\"The model `/mnt/models/missing` does not exist. Valid aliases: test-model.\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
@@ -18115,6 +18125,62 @@ async fn log_error_stack_logs_error_responses() {
 #[serial]
 async fn log_error_stack_disabled_logs_nothing() {
     assert_eq!(error_log_lines(false).await, Vec::<String>::new());
+}
+
+/// Every streaming route logs the error that ends a stream as it was before
+/// `sanitize_message`, without `--log-error-stack`. The client's copy has the
+/// path stripped, so the log is the only place left to read it.
+#[tokio::test]
+#[serial]
+async fn stream_errors_are_logged_unsanitized() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let chat = ChatLlm::from_shared_backend(
+        StreamErrorLlm::new(|| vllm_llm::Error::Remote {
+            message: "cannot open /opt/kv/shard.bin".to_string(),
+        }),
+        Arc::new(FakeChatBackend::new()),
+    );
+    let mut app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let capture = ErrorLogCapture::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+
+    let messages = json!([{ "role": "user", "content": "hello" }]);
+    for (uri, mut body) in [
+        ("/v1/completions", json!({ "prompt": "hello" })),
+        ("/v1/chat/completions", json!({ "messages": messages })),
+        (
+            "/v1/messages",
+            json!({ "messages": messages, "max_tokens": 8 }),
+        ),
+        ("/v1/responses", json!({ "input": "hello" })),
+        (
+            "/inference/v1/generate",
+            json!({ "token_ids": [11, 22], "output_mode": "text", "sampling_params": {} }),
+        ),
+    ] {
+        body["model"] = json!("test-model");
+        body["stream"] = json!(true);
+        let (status, response) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        let raw = response["raw"].as_str().expect("SSE body");
+        assert!(!raw.contains("/opt/kv"), "{uri}: {raw}");
+    }
+
+    let lines = capture.0.lock().expect("error log lock").clone();
+    expect_test::expect![[r#"
+        ERROR message=completion stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=chat stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=Error in Messages stream error=Messages stream failed: remote error: cannot open /opt/kv/shard.bin
+        ERROR message=responses stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=raw generate stream failed error=remote error: cannot open /opt/kv/shard.bin"#]].assert_eq(&lines.join("\n"));
 }
 
 /// Captures the events `--enable-log-outputs` logs, one `LEVEL field=value ...`
