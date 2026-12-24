@@ -7,17 +7,25 @@ use winnow::combinator::{opt, seq};
 use winnow::error::{ModalResult, StrContext};
 use winnow::prelude::*;
 use winnow::token::literal;
+use xgrammar_structural_tag::NormalizedToolChoice;
+use xgrammar_structural_tag::format::{Format, TagFormat, TriggeredTagsFormat};
+use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam, function_parameters};
 
 use super::{
     JsonToolCallConfig, JsonToolCallEvent, JsonToolCallWhitespace, JsonToolInput,
     argument_delta_event, json_key, tool_call_arguments_start, tool_call_name_field,
     tool_call_object_start,
 };
+use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::utils::{JsonObjectScanState, parse_buffered_event};
 use crate::tool::{
-    Result, StructuralTagBuilder, Tool, ToolCallDelta, ToolParser, ToolParserContext,
-    ToolParserError, ToolParserOutput,
+    Result, Tool, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
 };
+
+/// Text a call object starts with, up to its name.
+///
+/// Llama 3.3 often writes the `type` field that the other versions leave out.
+const CALL_PREFIXES: [&str; 2] = [r#"{"name": "#, r#"{"type": "function", "name": "#];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LlamaJsonMode {
@@ -145,8 +153,32 @@ impl Llama3JsonToolParser {
 }
 
 impl ToolParser for Llama3JsonToolParser {
-    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(xgrammar_structural_tag::Model::Llama.builder())
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        let Some(NormalizedToolChoice {
+            function_tools,
+            choice,
+            ..
+        }) = output_grammar::normalize_tool_choice(ctx)?
+        else {
+            return Ok(None);
+        };
+        // An `auto` allowed-tools choice may list no tool.
+        if function_tools.is_empty() {
+            return Ok(None);
+        }
+
+        let calls = function_tools.iter().flat_map(call_tags);
+        if choice.is_forced() {
+            return Ok(Some(Format::or(calls.map(Format::Tag).collect())));
+        }
+        let mut format = TriggeredTagsFormat::new(&CALL_PREFIXES, calls.collect())
+            .with_excludes(&["<think>", "</think>"])
+            .with_stop_after_first(!ctx.parallel_tool_calls);
+        format.at_least_one = choice == BuilderToolChoice::Required;
+        Ok(Some(Format::TriggeredTags(format)))
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -194,6 +226,18 @@ impl ToolParser for Llama3JsonToolParser {
     fn reset(&mut self) -> DecodedText {
         Llama3JsonToolParser::reset(self)
     }
+}
+
+/// Build the grammar of one call to `tool`, once per way to start the object.
+fn call_tags(tool: &FunctionToolParam) -> [TagFormat; 2] {
+    let encoded_name = serde_json::to_string(&tool.function.name).expect("valid JSON string");
+    CALL_PREFIXES.map(|prefix| {
+        TagFormat::new(
+            format!(r#"{prefix}{encoded_name}, "parameters": "#),
+            Format::json_schema(function_parameters(&tool.function)),
+            "}",
+        )
+    })
 }
 
 /// Parse a Llama JSON event for the current parser mode.
@@ -286,13 +330,17 @@ fn after_call_event(input: &mut JsonToolInput<'_>) -> ModalResult<LlamaJsonEvent
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
+    use serde_json::json;
     use thiserror_ext::AsReport;
+    use xgrammar_structural_tag::ToolChoice;
 
     use super::Llama3JsonToolParser;
+    use crate::output_grammar::test_utils::outline;
+    use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
     use crate::tool::test_utils::{
         collect_stream, skipped_special_token, split_by_chars, test_tools,
     };
-    use crate::tool::{ToolParser, ToolParserOutput, ToolParserTestExt as _};
+    use crate::tool::{Tool, ToolParser, ToolParserOutput, ToolParserTestExt as _};
 
     fn build_tool_call(function_name: &str, parameters: &str) -> String {
         format!(r#"{{"name":"{function_name}","parameters":{parameters}}}"#)
@@ -668,5 +716,58 @@ mod tests {
 
         expect![[r#"tool parser parsing failed: near " trailing": invalid Llama JSON"#]]
             .assert_eq(&error.to_report_string());
+    }
+
+    /// The grammar constrains every call header the parser accepts in the
+    /// model's own spacing, so a strict tool stays strict in both.
+    #[test]
+    fn llama_json_output_grammar_covers_both_call_prefixes() {
+        let tools = [("search", "query", "string"), ("add", "x", "integer")].map(
+            |(name, parameter, parameter_type)| Tool {
+                name: name.to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": { parameter: { "type": parameter_type } },
+                    "required": [parameter]
+                }),
+                strict: Some(true),
+                defer_loading: None,
+            },
+        );
+        let build = |tool_choice: ToolChoice, parallel_tool_calls| {
+            let format = Llama3JsonToolParser::new(&tools)
+                .build_call_format(&OutputGrammarContext {
+                    tools: &tools,
+                    tool_choice: &tool_choice,
+                    tool_strict_level: ToolStrictLevel::Auto,
+                    parallel_tool_calls,
+                    answer: None,
+                    commentary: None,
+                })
+                .unwrap()
+                .unwrap();
+            outline(&format)
+        };
+
+        expect![[r#"
+            triggered_tags [`{"name": `, `{"type": "function", "name": `] excluding [`<think>`, `</think>`]
+              tag `{"name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"type": "function", "name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"name": "add", "parameters": ` json({ x: integer }) `}`
+              tag `{"type": "function", "name": "add", "parameters": ` json({ x: integer }) `}`
+        "#]].assert_eq(&build(ToolChoice::auto(), true));
+        expect![[r#"
+            triggered_tags [`{"name": `, `{"type": "function", "name": `] excluding [`<think>`, `</think>`] at_least_one stop_after_first
+              tag `{"name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"type": "function", "name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"name": "add", "parameters": ` json({ x: integer }) `}`
+              tag `{"type": "function", "name": "add", "parameters": ` json({ x: integer }) `}`
+        "#]].assert_eq(&build(ToolChoice::required(), false));
+        expect![[r#"
+            or
+              tag `{"name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"type": "function", "name": "search", "parameters": ` json({ query: string }) `}`
+        "#]].assert_eq(&build(ToolChoice::function("search"), true));
     }
 }
