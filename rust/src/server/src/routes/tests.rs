@@ -16987,7 +16987,11 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn start_profile_route_sends_expected_utility_call() {
-    for content_type in [None, Some("application/json")] {
+    for (content_type, request_body) in [
+        (None, ""),
+        (Some("application/json"), ""),
+        (Some("application/json"), "null"),
+    ] {
         let (app, engine_task) = test_profiling_app_with_engine_script(|dealer, push| {
             boxed_test_future(async move {
                 let start = profile_start_without_overrides();
@@ -17003,7 +17007,7 @@ async fn start_profile_route_sends_expected_utility_call() {
         }
         let response = app
             .clone()
-            .call(request.body(Body::empty()).expect("build request"))
+            .call(request.body(Body::from(request_body)).expect("build request"))
             .await
             .expect("call app");
 
@@ -17012,7 +17016,7 @@ async fn start_profile_route_sends_expected_utility_call() {
         assert_eq!(
             status,
             StatusCode::OK,
-            "{content_type:?}: {}",
+            "{content_type:?} {request_body:?}: {}",
             String::from_utf8_lossy(&body)
         );
         assert!(body.is_empty());
