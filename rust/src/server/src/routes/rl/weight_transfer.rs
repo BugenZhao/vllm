@@ -172,16 +172,19 @@ pub async fn finish_weight_update(
     let request = body.map(|Json(request)| request).unwrap_or_default();
 
     let client = state.engine_core_client();
-    let _recorder = METRICS.api_server.record_weight_operation("finish");
-    client
-        .finish_weight_update()
-        .await
-        .map_err(|error| utility_call_error("finish_weight_update", error))?;
-    if let Some(version) = request.weight_version {
+    {
+        // The comparison below is not part of the operation.
+        let _recorder = METRICS.api_server.record_weight_operation("finish");
         client
-            .set_weight_version(&version)
+            .finish_weight_update()
             .await
-            .map_err(|error| utility_call_error("set_weight_version", error))?;
+            .map_err(|error| utility_call_error("finish_weight_update", error))?;
+        if let Some(version) = request.weight_version {
+            client
+                .set_weight_version(&version)
+                .await
+                .map_err(|error| utility_call_error("set_weight_version", error))?;
+        }
     }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(
