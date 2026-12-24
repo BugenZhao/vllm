@@ -3651,18 +3651,22 @@ async fn sleep_and_wake_calls_record_engine_sleep_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cache_config_info_exports_each_engine_cache_config() {
+async fn cache_config_info_sums_gpu_blocks_over_engines() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
     let mut engines = Vec::new();
     for engine_index in 0..2_u16 {
+        let num_gpu_blocks = 1000 + u64::from(engine_index);
         let ready_response = EngineCoreReadyResponse {
+            num_gpu_blocks,
             cache_config_info: Some(BTreeMap::from([
                 ("block_size".to_string(), "16".to_string()),
+                ("num_gpu_blocks".to_string(), num_gpu_blocks.to_string()),
+                // Stays each engine's own.
                 (
-                    "num_gpu_blocks".to_string(),
-                    (1000 + engine_index).to_string(),
+                    "kv_cache_size_tokens".to_string(),
+                    (16 * num_gpu_blocks).to_string(),
                 ),
                 // Keeps other tests' engines off these series.
                 ("test".to_string(), "cache-config-info".to_string()),
@@ -3699,10 +3703,12 @@ async fn cache_config_info_exports_each_engine_cache_config() {
         .collect::<Vec<_>>();
     // Family series render in hash order.
     series.sort();
+    // Every engine's series carries the total, as in Python; other labels stay
+    // per engine.
     expect_test::expect![[r#"
         [
-            "vllm:cache_config_info{block_size=\"16\",engine=\"0\",num_gpu_blocks=\"1000\",test=\"cache-config-info\"} 1.0",
-            "vllm:cache_config_info{block_size=\"16\",engine=\"1\",num_gpu_blocks=\"1001\",test=\"cache-config-info\"} 1.0",
+            "vllm:cache_config_info{block_size=\"16\",engine=\"0\",kv_cache_size_tokens=\"16000\",num_gpu_blocks=\"2001\",test=\"cache-config-info\"} 1.0",
+            "vllm:cache_config_info{block_size=\"16\",engine=\"1\",kv_cache_size_tokens=\"16016\",num_gpu_blocks=\"2001\",test=\"cache-config-info\"} 1.0",
         ]
     "#]].assert_debug_eq(&series);
 
