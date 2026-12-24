@@ -61,7 +61,7 @@ pub use vllm_chat::{
 };
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig};
 pub use vllm_llm::AdmissionLimits;
-use vllm_llm::{EngineCoreLlm, Llm};
+use vllm_llm::{EngineCoreLlm, Llm, StatsLogOptions};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
 use vllm_mm_cache::MmHandouts;
@@ -344,7 +344,13 @@ async fn connect_engine_core(
     }
 
     let llm = EngineCoreLlm::new(client)
-        .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
+        .with_log_stats(
+            engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats),
+            StatsLogOptions {
+                compute_nans_in_logits: engine_core.compute_nans_in_logits,
+                aggregate_engines: engine_core.aggregate_engine_logging,
+            },
+        )
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
         .with_stream_interval(engine_core.stream_interval)
         .with_admission_limits(engine_core.admission_limits)

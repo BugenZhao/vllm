@@ -505,6 +505,12 @@ pub struct EngineCoreConfig {
     /// Interval between periodic stats logs (`VLLM_LOG_STATS_INTERVAL`,
     /// default 10s), or `None` to never log while still recording stats.
     pub log_stats_interval: Option<Duration>,
+    /// Whether engines compute NaNs in logits (`VLLM_COMPUTE_NANS_IN_LOGITS`),
+    /// so the periodic stats log reports corrupted requests.
+    pub compute_nans_in_logits: bool,
+    /// Log one periodic stats line set for all engines instead of one per
+    /// engine (`--aggregate-engine-logging`).
+    pub aggregate_engine_logging: bool,
     /// Replacement bucket bounds for the request and scheduler histogram
     /// families (`--custom-histogram-buckets`); empty keeps the defaults. The
     /// buckets are process-wide and fixed when the first `EngineCoreLlm` is

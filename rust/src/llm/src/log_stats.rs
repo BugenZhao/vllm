@@ -27,6 +27,7 @@ struct EngineMetrics {
     generation_tokens: U64Counter,
     num_preemptions: U64Counter,
     request_success: RequestSuccessCounters,
+    corrupted_requests: U64Counter,
     spec_decode_num_drafts: U64Counter,
     spec_decode_num_draft_tokens: U64Counter,
     spec_decode_num_accepted_tokens: U64Counter,
@@ -58,6 +59,7 @@ struct CounterSnapshot {
     generation_tokens: u64,
     num_preemptions: u64,
     num_finished_reqs: u64,
+    num_corrupted_reqs: u64,
     spec_decode_num_drafts: u64,
     spec_decode_num_draft_tokens: u64,
     spec_decode_num_accepted_tokens: u64,
@@ -86,7 +88,19 @@ struct MfuLogStats {
     gbps_per_gpu: f64,
 }
 
-/// Periodic stats logger that mirrors Python vLLM's `LoggingStatLogger`.
+/// What the periodic stats log reports, beyond its interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatsLogOptions {
+    /// Engines compute NaNs in logits (`VLLM_COMPUTE_NANS_IN_LOGITS`), so the
+    /// log reports corrupted requests.
+    pub compute_nans_in_logits: bool,
+    /// Log one set of lines for all engines (`--aggregate-engine-logging`)
+    /// instead of one per engine.
+    pub aggregate_engines: bool,
+}
+
+/// Periodic stats logger that mirrors Python vLLM's `LoggingStatLogger`, one
+/// per engine, or `AggregatedLoggingStatLogger` when aggregating.
 ///
 /// Spawns a background task that logs throughput and scheduler state at a fixed
 /// interval. When idle (both current and previous throughputs are zero), logs
@@ -98,11 +112,222 @@ pub(crate) struct StatsLogger {
 
 impl StatsLogger {
     /// Start the background stats logging task.
-    pub(crate) fn start(model_name: String, engine_indices: Vec<u32>, interval: Duration) -> Self {
+    pub(crate) fn start(
+        model_name: String,
+        engine_indices: Vec<u32>,
+        interval: Duration,
+        options: StatsLogOptions,
+    ) -> Self {
         let task = AbortOnDropHandle::new(tokio::spawn(async move {
-            run_stats_logger(model_name, engine_indices, interval).await;
+            run_stats_logger(model_name, engine_indices, interval, options).await;
         }));
         Self { _task: task }
+    }
+}
+
+/// The engines one set of stats lines covers, with the state carried between
+/// intervals, like one Python `LoggingStatLogger`.
+struct LogGroup {
+    prefix: String,
+    engines: Vec<EngineMetrics>,
+    /// Python's aggregated logger omits the MFU line: per-GPU rates averaged
+    /// across engines mislead.
+    log_mfu: bool,
+    prev: CounterSnapshot,
+    last_prompt_throughput: f64,
+    last_generation_throughput: f64,
+}
+
+impl LogGroup {
+    fn new(prefix: String, engines: Vec<EngineMetrics>, log_mfu: bool) -> Self {
+        let prev = read_counters(&engines);
+        Self {
+            prefix,
+            engines,
+            log_mfu,
+            prev,
+            last_prompt_throughput: 0.0,
+            last_generation_throughput: 0.0,
+        }
+    }
+
+    /// Log one group's lines for an interval of `elapsed` seconds.
+    fn log_interval(&mut self, elapsed: f64, compute_nans_in_logits: bool, msg: &mut String) {
+        let LogGroup {
+            prefix: log_prefix,
+            engines,
+            log_mfu,
+            prev,
+            last_prompt_throughput,
+            last_generation_throughput,
+        } = self;
+        let curr = read_counters(engines);
+        let raw_log_stats = drain_scheduler_log_stats(engines);
+
+        let prompt_throughput =
+            curr.prompt_tokens.wrapping_sub(prev.prompt_tokens) as f64 / elapsed;
+        let generation_throughput =
+            curr.generation_tokens.wrapping_sub(prev.generation_tokens) as f64 / elapsed;
+
+        // Idle = both current and previous throughputs are zero.
+        let is_idle = prompt_throughput == 0.0
+            && generation_throughput == 0.0
+            && *last_prompt_throughput == 0.0
+            && *last_generation_throughput == 0.0;
+
+        /// Emit one stats line at DEBUG while idle and INFO while active.
+        macro_rules! log_stats_line {
+            ($($arg:tt)*) => {
+                if is_idle {
+                    debug!($($arg)*);
+                } else {
+                    info!($($arg)*);
+                }
+            };
+        }
+
+        // Read scheduler gauges (aggregate across the group's engines).
+        let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(engines);
+        let num_deferred = read_deferred_waiting(engines);
+        let [
+            kv_fetch_waiting_to_start,
+            kv_fetch_in_progress,
+            kv_fetch_completed_waiting,
+        ] = read_kv_fetch_by_stage(engines);
+        let delta_preemptions = curr.num_preemptions.wrapping_sub(prev.num_preemptions);
+        let delta_finished_reqs = curr.num_finished_reqs.wrapping_sub(prev.num_finished_reqs);
+        let delta_corrupted_reqs = curr.num_corrupted_reqs.wrapping_sub(prev.num_corrupted_reqs);
+
+        let spec_decoding_log_stats = spec_decoding_log_stats(&curr, prev, elapsed, &raw_log_stats);
+        let mfu_log_stats = log_mfu.then(|| mfu_log_stats(&curr, prev, elapsed)).flatten();
+
+        // Build the log line.
+        msg.clear();
+        write!(
+            msg,
+            "{log_prefix}Avg prompt throughput: {prompt_throughput:.1} tokens/s, \
+             Avg generation throughput: {generation_throughput:.1} tokens/s, \
+             Running: {num_running} reqs, \
+             Waiting: {num_waiting} reqs"
+        )
+        .unwrap();
+        if num_deferred > 0 {
+            write!(msg, ", Deferred: {num_deferred} reqs").unwrap();
+        }
+        write!(msg, ", Finished: {delta_finished_reqs} reqs").unwrap();
+        if kv_fetch_waiting_to_start + kv_fetch_in_progress + kv_fetch_completed_waiting > 0 {
+            write!(
+                msg,
+                ", KV fetch: {kv_fetch_waiting_to_start} waiting to start, \
+                 {kv_fetch_in_progress} in progress, \
+                 {kv_fetch_completed_waiting} completed waiting"
+            )
+            .unwrap();
+        }
+        if delta_preemptions > 0 {
+            write!(msg, ", Preemptions: {delta_preemptions}").unwrap();
+        }
+        write!(
+            msg,
+            ", {} KV cache usage: {:.1}%",
+            METRICS.scheduler.kv_cache_device(),
+            kv_cache_usage * 100.0,
+        )
+        .unwrap();
+        let write_hit_rate = |msg: &mut String, cache: &str, hit_rate: Option<f64>| {
+            if let Some(hit_rate) = hit_rate {
+                write!(msg, ", {cache} hit rate: {hit_rate:.1}%").unwrap();
+            }
+        };
+        write_hit_rate(
+            msg,
+            "Prefix cache",
+            CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.prefix_cache)),
+        );
+        // Python places the count between the prefix and external hit rates,
+        // and prints it even when it is zero.
+        if compute_nans_in_logits {
+            write!(msg, ", Corrupted: {delta_corrupted_reqs} reqs").unwrap();
+        }
+        write_hit_rate(
+            msg,
+            "External prefix cache",
+            CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.external_prefix_cache)),
+        );
+        write_hit_rate(
+            msg,
+            "MM cache",
+            CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.mm_cache)),
+        );
+
+        log_stats_line!("{msg}");
+
+        if let Some(spec_stats) = spec_decoding_log_stats {
+            msg.clear();
+            write!(
+                msg,
+                "SpecDecoding metrics: \
+                 Mean acceptance length: {:.2}, \
+                 Mean draft length: {:.2}, \
+                 Accepted throughput: {:.2} tokens/s, \
+                 Drafted throughput: {:.2} tokens/s, \
+                 Accepted: {} tokens, \
+                 Drafted: {} tokens, \
+                 Verified: {} tokens",
+                spec_stats.mean_acceptance_length,
+                spec_stats.mean_draft_length,
+                spec_stats.accepted_throughput,
+                spec_stats.draft_throughput,
+                spec_stats.accepted_tokens,
+                spec_stats.draft_tokens,
+                spec_stats.verified_tokens,
+            )
+            .unwrap();
+            if !spec_stats.per_position_acceptance_rates.is_empty() {
+                msg.push_str(", Per-position acceptance rate: ");
+                format_position_rates(msg, &spec_stats.per_position_acceptance_rates);
+            }
+            write!(
+                msg,
+                ", Avg Draft acceptance rate: {:.1}%",
+                spec_stats.draft_acceptance_rate,
+            )
+            .unwrap();
+            log_stats_line!("{msg}");
+        }
+
+        // `--cudagraph-metrics` summaries are not logged here; the vllm:cudagraph_*
+        // Prometheus metrics carry the same steps.
+
+        if let Some(mfu_stats) = mfu_log_stats {
+            log_stats_line!(
+                "{log_prefix}MFU: {:.1} TF/s/device {:.1} GB/s/device",
+                mfu_stats.tflops_per_gpu,
+                mfu_stats.gbps_per_gpu,
+            );
+        }
+
+        *last_prompt_throughput = prompt_throughput;
+        *last_generation_throughput = generation_throughput;
+        *prev = curr;
+    }
+}
+
+/// Group the engines' stats like Python: one group per engine by default, a
+/// single `N Engines Aggregated` group with `--aggregate-engine-logging`.
+fn log_groups(model_name: &str, engine_indices: &[u32], aggregate_engines: bool) -> Vec<LogGroup> {
+    let engines = resolve_engine_metrics(model_name, engine_indices);
+    if aggregate_engines {
+        let prefix = format!("{} Engines Aggregated: ", engines.len());
+        vec![LogGroup::new(prefix, engines, false)]
+    } else {
+        engine_indices
+            .iter()
+            .zip(engines)
+            .map(|(engine, metrics)| {
+                LogGroup::new(format!("Engine {engine:03}: "), vec![metrics], true)
+            })
+            .collect()
     }
 }
 
@@ -135,6 +360,7 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
                 generation_tokens: m.request.generation_tokens.get_or_create_owned(&el),
                 num_preemptions: m.scheduler.state.num_preemptions.get_or_create_owned(&el),
                 request_success: RequestSuccessCounters::resolve(model_name, engine),
+                corrupted_requests: m.request.corrupted_requests.get_or_create_owned(&el),
                 spec_decode_num_drafts: m.scheduler.spec_decode.num_drafts.get_or_create_owned(&el),
                 spec_decode_num_draft_tokens: m
                     .scheduler
@@ -194,9 +420,13 @@ fn resolve_engine_metrics(model_name: &str, engine_indices: &[u32]) -> Vec<Engin
         .collect()
 }
 
-async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval: Duration) {
-    let engines = resolve_engine_metrics(&model_name, &engine_indices);
-    let log_prefix = log_prefix(&engine_indices);
+async fn run_stats_logger(
+    model_name: String,
+    engine_indices: Vec<u32>,
+    interval: Duration,
+    options: StatsLogOptions,
+) {
+    let mut groups = log_groups(&model_name, &engine_indices, options.aggregate_engines);
 
     // A zero period panics, so round it up to the shortest one.
     let mut interval = tokio::time::interval(interval.max(Duration::from_nanos(1)));
@@ -205,11 +435,7 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
     // interval.
     interval.tick().await;
 
-    let mut prev = read_counters(&engines);
     let mut last_log_time = Instant::now();
-    let mut last_prompt_throughput: f64 = 0.0;
-    let mut last_generation_throughput: f64 = 0.0;
-
     let mut msg = String::new();
     loop {
         interval.tick().await;
@@ -219,159 +445,10 @@ async fn run_stats_logger(model_name: String, engine_indices: Vec<u32>, interval
         if elapsed <= 0.0 {
             continue;
         }
-
-        let curr = read_counters(&engines);
-        let raw_log_stats = drain_scheduler_log_stats(&engines);
-
-        let prompt_throughput =
-            curr.prompt_tokens.wrapping_sub(prev.prompt_tokens) as f64 / elapsed;
-        let generation_throughput =
-            curr.generation_tokens.wrapping_sub(prev.generation_tokens) as f64 / elapsed;
-
-        // Idle = both current and previous throughputs are zero.
-        let is_idle = prompt_throughput == 0.0
-            && generation_throughput == 0.0
-            && last_prompt_throughput == 0.0
-            && last_generation_throughput == 0.0;
-
-        /// Emit one stats line at DEBUG while idle and INFO while active.
-        macro_rules! log_stats_line {
-            ($($arg:tt)*) => {
-                if is_idle {
-                    debug!($($arg)*);
-                } else {
-                    info!($($arg)*);
-                }
-            };
+        for group in &mut groups {
+            group.log_interval(elapsed, options.compute_nans_in_logits, &mut msg);
         }
-
-        // Read scheduler gauges (aggregate across engines).
-        let (num_running, num_waiting, kv_cache_usage) = read_scheduler_gauges(&engines);
-        let num_deferred = read_deferred_waiting(&engines);
-        let [
-            kv_fetch_waiting_to_start,
-            kv_fetch_in_progress,
-            kv_fetch_completed_waiting,
-        ] = read_kv_fetch_by_stage(&engines);
-        let delta_preemptions = curr.num_preemptions.wrapping_sub(prev.num_preemptions);
-        let delta_finished_reqs = curr.num_finished_reqs.wrapping_sub(prev.num_finished_reqs);
-
-        let spec_decoding_log_stats =
-            spec_decoding_log_stats(&curr, &prev, elapsed, &raw_log_stats);
-        let mfu_log_stats = mfu_log_stats(&curr, &prev, elapsed, engines.len());
-
-        // Build the log line.
-        msg.clear();
-        write!(
-            msg,
-            "{log_prefix}Avg prompt throughput: {prompt_throughput:.1} tokens/s, \
-             Avg generation throughput: {generation_throughput:.1} tokens/s, \
-             Running: {num_running} reqs, \
-             Waiting: {num_waiting} reqs"
-        )
-        .unwrap();
-        if num_deferred > 0 {
-            write!(msg, ", Deferred: {num_deferred} reqs").unwrap();
-        }
-        write!(msg, ", Finished: {delta_finished_reqs} reqs").unwrap();
-        if kv_fetch_waiting_to_start + kv_fetch_in_progress + kv_fetch_completed_waiting > 0 {
-            write!(
-                msg,
-                ", KV fetch: {kv_fetch_waiting_to_start} waiting to start, \
-                 {kv_fetch_in_progress} in progress, \
-                 {kv_fetch_completed_waiting} completed waiting"
-            )
-            .unwrap();
-        }
-        if delta_preemptions > 0 {
-            write!(msg, ", Preemptions: {delta_preemptions}").unwrap();
-        }
-        write!(
-            msg,
-            ", {} KV cache usage: {:.1}%",
-            METRICS.scheduler.kv_cache_device(),
-            kv_cache_usage * 100.0,
-        )
-        .unwrap();
-        let hit_rates = [
-            (
-                "Prefix cache",
-                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.prefix_cache)),
-            ),
-            (
-                "External prefix cache",
-                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.external_prefix_cache)),
-            ),
-            (
-                "MM cache",
-                CachingMetrics::hit_rate_percent(engines.iter().map(|e| &e.mm_cache)),
-            ),
-        ];
-        for (cache, hit_rate) in hit_rates {
-            if let Some(hit_rate) = hit_rate {
-                write!(msg, ", {cache} hit rate: {hit_rate:.1}%").unwrap();
-            }
-        }
-
-        log_stats_line!("{msg}");
-
-        if let Some(spec_stats) = spec_decoding_log_stats {
-            msg.clear();
-            write!(
-                msg,
-                "SpecDecoding metrics: \
-                 Mean acceptance length: {:.2}, \
-                 Mean draft length: {:.2}, \
-                 Accepted throughput: {:.2} tokens/s, \
-                 Drafted throughput: {:.2} tokens/s, \
-                 Accepted: {} tokens, \
-                 Drafted: {} tokens, \
-                 Verified: {} tokens",
-                spec_stats.mean_acceptance_length,
-                spec_stats.mean_draft_length,
-                spec_stats.accepted_throughput,
-                spec_stats.draft_throughput,
-                spec_stats.accepted_tokens,
-                spec_stats.draft_tokens,
-                spec_stats.verified_tokens,
-            )
-            .unwrap();
-            if !spec_stats.per_position_acceptance_rates.is_empty() {
-                msg.push_str(", Per-position acceptance rate: ");
-                format_position_rates(&mut msg, &spec_stats.per_position_acceptance_rates);
-            }
-            write!(
-                msg,
-                ", Avg Draft acceptance rate: {:.1}%",
-                spec_stats.draft_acceptance_rate,
-            )
-            .unwrap();
-            log_stats_line!("{msg}");
-        }
-
-        // `--cudagraph-metrics` summaries are not logged here; the vllm:cudagraph_*
-        // Prometheus metrics carry the same steps.
-
-        if let Some(mfu_stats) = mfu_log_stats {
-            log_stats_line!(
-                "{log_prefix}MFU: {:.1} TF/s/device {:.1} GB/s/device",
-                mfu_stats.tflops_per_gpu,
-                mfu_stats.gbps_per_gpu,
-            );
-        }
-
-        last_prompt_throughput = prompt_throughput;
-        last_generation_throughput = generation_throughput;
         last_log_time = now;
-        prev = curr;
-    }
-}
-
-/// Name the engines a stats line covers, like Python's `log_prefix`.
-fn log_prefix(engine_indices: &[u32]) -> String {
-    match engine_indices {
-        [engine] => format!("Engine {engine:03}: "),
-        engines => format!("{} Engines Aggregated: ", engines.len()),
     }
 }
 
@@ -383,6 +460,7 @@ fn read_counters(engines: &[EngineMetrics]) -> CounterSnapshot {
         snap.generation_tokens += e.generation_tokens.get();
         snap.num_preemptions += e.num_preemptions.get();
         snap.num_finished_reqs += e.request_success.total();
+        snap.num_corrupted_reqs += e.corrupted_requests.get();
         snap.spec_decode_num_drafts += e.spec_decode_num_drafts.get();
         snap.spec_decode_num_draft_tokens += e.spec_decode_num_draft_tokens.get();
         snap.spec_decode_num_accepted_tokens += e.spec_decode_num_accepted_tokens.get();
@@ -498,12 +576,11 @@ fn spec_decoding_log_stats(
     })
 }
 
-/// Compute average per-GPU MFU rates for one logging interval.
+/// Compute one engine's per-GPU MFU rates for one logging interval.
 fn mfu_log_stats(
     curr: &CounterSnapshot,
     prev: &CounterSnapshot,
     elapsed: f64,
-    engine_count: usize,
 ) -> Option<MfuLogStats> {
     let flops = curr.estimated_flops_per_gpu.wrapping_sub(prev.estimated_flops_per_gpu);
     let read_bytes = curr
@@ -517,11 +594,10 @@ fn mfu_log_stats(
         return None;
     }
 
-    let denominator = elapsed * engine_count.max(1) as f64;
-    let (tflops_per_gpu, gbps_per_gpu) = if denominator > 0.0 {
+    let (tflops_per_gpu, gbps_per_gpu) = if elapsed > 0.0 {
         (
-            flops as f64 / denominator / 1e12,
-            (read_bytes as f64 + write_bytes as f64) / denominator / 1e9,
+            flops as f64 / elapsed / 1e12,
+            (read_bytes as f64 + write_bytes as f64) / elapsed / 1e9,
         )
     } else {
         (0.0, 0.0)
@@ -582,8 +658,13 @@ mod tests {
         }
     }
 
-    /// Log one interval with traffic and one without, 10 s each.
-    async fn log_two_intervals(model_name: &str, engine_indices: &[u32]) -> String {
+    /// Log one interval with traffic and one without, 10 s each. The first
+    /// engine gets the traffic; the others stay idle, so their lines are DEBUG.
+    async fn log_two_intervals(
+        model_name: &str,
+        engine_indices: &[u32],
+        options: StatsLogOptions,
+    ) -> String {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer({
@@ -592,7 +673,7 @@ mod tests {
             })
             .with_ansi(false)
             .without_time()
-            .with_level(false)
+            .with_max_level(tracing::Level::DEBUG)
             .with_target(false)
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
@@ -600,29 +681,46 @@ mod tests {
         let engines = resolve_engine_metrics(model_name, engine_indices);
         let traffic = async {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            for &engine in engine_indices {
-                let cache_stats = |hits| PrefixCacheStats {
-                    base: BaseCacheStats {
-                        requests: 1,
-                        queries: 8,
-                        hits,
-                        ..Default::default()
-                    },
+            let (&busy, _) = engine_indices.split_first().expect("at least one engine");
+            let cache_stats = |hits| PrefixCacheStats {
+                base: BaseCacheStats {
+                    requests: 1,
+                    queries: 8,
+                    hits,
                     ..Default::default()
-                };
-                METRICS
-                    .scheduler
-                    .resolve_handles(model_name, engine, Default::default())
-                    .prefix_cache
-                    .record(&cache_stats(4), Some(&cache_stats(2)));
-                METRICS.mm_cache.resolve(model_name, engine).record(4, 3);
+                },
+                ..Default::default()
+            };
+            METRICS
+                .scheduler
+                .resolve_handles(model_name, busy, Default::default())
+                .prefix_cache
+                .record(&cache_stats(4), Some(&cache_stats(2)));
+            // Only a single engine can share a multimodal processor cache.
+            if engine_indices.len() == 1 {
+                METRICS.mm_cache.resolve(model_name, busy).record(4, 3);
             }
+            // Two requests finished, one of them with NaNs in its logits.
+            let labels = EngineLabels {
+                model_name: model_name.to_string(),
+                engine: busy,
+            };
+            METRICS.request.corrupted_requests.get_or_create(&labels).inc();
+            METRICS
+                .request
+                .request_success
+                .get_or_create(&FinishedReasonLabels {
+                    model_name: model_name.to_string(),
+                    engine: busy,
+                    finished_reason: "stop",
+                })
+                .inc_by(2);
+            engines[0].prompt_tokens_computed.inc_by(1000);
+            engines[0].generation_tokens.inc_by(205);
+            engines[0].estimated_flops_per_gpu.inc_by(20_000_000_000_000);
+            engines[0].scheduler_running.set(2);
+            engines[0].scheduler_waiting.set(1);
             for engine in &engines {
-                engine.prompt_tokens_computed.inc_by(1000);
-                engine.generation_tokens.inc_by(205);
-                engine.estimated_flops_per_gpu.inc_by(20_000_000_000_000);
-                engine.scheduler_running.set(2);
-                engine.scheduler_waiting.set(1);
                 engine.kv_cache_usage.set(0.125);
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -638,6 +736,7 @@ mod tests {
                 model_name.to_string(),
                 engine_indices.to_vec(),
                 Duration::from_secs(10),
+                options,
             ) => unreachable!("the stats logger runs until it is aborted"),
             _ = traffic => {}
         }
@@ -649,20 +748,74 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn stats_lines_are_worded_like_python() {
         expect![[r#"
-            Engine 003: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
-            Engine 003: MFU: 2.0 TF/s/device 0.0 GB/s/device
-            Engine 003: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-one-engine", &[3]).await);
+            INFO Engine 003: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 2 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
+            INFO Engine 003: MFU: 2.0 TF/s/device 0.0 GB/s/device
+            INFO Engine 003: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(
+            &log_two_intervals("stats-lines-one-engine", &[3], StatsLogOptions::default()).await,
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_lines_are_logged_per_engine_unless_aggregated() {
         expect![[r#"
-            2 Engines Aggregated: Avg prompt throughput: 200.0 tokens/s, Avg generation throughput: 41.0 tokens/s, Running: 4 reqs, Waiting: 2 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%
-            2 Engines Aggregated: MFU: 2.0 TF/s/device 0.0 GB/s/device
-            2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%, MM cache hit rate: 75.0%"#]].assert_eq(&log_two_intervals("stats-lines-two-engines", &[0, 1]).await);
+            INFO Engine 000: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 2 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%
+            INFO Engine 000: MFU: 2.0 TF/s/device 0.0 GB/s/device
+            DEBUG Engine 001: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%
+            INFO Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%
+            DEBUG Engine 001: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%"#]].assert_eq(
+            &log_two_intervals(
+                "stats-lines-per-engine",
+                &[0, 1],
+                StatsLogOptions::default(),
+            )
+            .await,
+        );
+        // Like Python's aggregated logger, without the MFU line.
+        let aggregated = StatsLogOptions {
+            aggregate_engines: true,
+            ..Default::default()
+        };
+        expect![[r#"
+            INFO 2 Engines Aggregated: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 2 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%
+            INFO 2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, External prefix cache hit rate: 25.0%"#]]
+            .assert_eq(&log_two_intervals("stats-lines-aggregated", &[0, 1], aggregated).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_lines_count_corrupted_requests_when_engines_compute_nans() {
+        let per_engine = StatsLogOptions {
+            compute_nans_in_logits: true,
+            ..Default::default()
+        };
+        expect![[r#"
+            INFO Engine 000: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 2 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, Corrupted: 1 reqs, External prefix cache hit rate: 25.0%
+            INFO Engine 000: MFU: 2.0 TF/s/device 0.0 GB/s/device
+            DEBUG Engine 001: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 12.5%, Corrupted: 0 reqs
+            INFO Engine 000: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, Corrupted: 0 reqs, External prefix cache hit rate: 25.0%
+            DEBUG Engine 001: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Corrupted: 0 reqs"#]].assert_eq(
+            &log_two_intervals("stats-lines-corrupted-per-engine", &[0, 1], per_engine).await,
+        );
+        let aggregated = StatsLogOptions {
+            aggregate_engines: true,
+            ..per_engine
+        };
+        expect![[r#"
+            INFO 2 Engines Aggregated: Avg prompt throughput: 100.0 tokens/s, Avg generation throughput: 20.5 tokens/s, Running: 2 reqs, Waiting: 1 reqs, Finished: 2 reqs, GPU KV cache usage: 12.5%, Prefix cache hit rate: 50.0%, Corrupted: 1 reqs, External prefix cache hit rate: 25.0%
+            INFO 2 Engines Aggregated: Avg prompt throughput: 0.0 tokens/s, Avg generation throughput: 0.0 tokens/s, Running: 0 reqs, Waiting: 0 reqs, Finished: 0 reqs, GPU KV cache usage: 0.0%, Prefix cache hit rate: 50.0%, Corrupted: 0 reqs, External prefix cache hit rate: 25.0%"#]].assert_eq(
+            &log_two_intervals("stats-lines-corrupted-aggregated", &[0, 1], aggregated).await,
+        );
     }
 
     #[tokio::test]
     async fn stats_logger_runs_with_zero_interval() {
         let result = tokio::time::timeout(
             Duration::from_millis(20),
-            run_stats_logger("model".to_string(), Vec::new(), Duration::ZERO),
+            run_stats_logger(
+                "model".to_string(),
+                Vec::new(),
+                Duration::ZERO,
+                StatsLogOptions::default(),
+            ),
         )
         .await;
         assert!(result.is_err(), "the stats logger runs until it is aborted");
@@ -726,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn mfu_log_stats_averages_per_gpu_across_engines() {
+    fn mfu_log_stats_uses_interval_deltas() {
         let prev = CounterSnapshot {
             estimated_flops_per_gpu: 10,
             estimated_read_bytes_per_gpu: 10,
@@ -740,10 +893,10 @@ mod tests {
             ..Default::default()
         };
 
-        let stats = mfu_log_stats(&curr, &prev, 2.0, 2).unwrap();
+        let stats = mfu_log_stats(&curr, &prev, 2.0).unwrap();
 
-        assert_eq!(stats.tflops_per_gpu, 1.0);
-        assert_eq!(stats.gbps_per_gpu, 1.0);
+        assert_eq!(stats.tflops_per_gpu, 2.0);
+        assert_eq!(stats.gbps_per_gpu, 2.0);
     }
 
     #[test]

@@ -502,10 +502,13 @@ fn serve_args_forward_python_flags_with_separator() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        aggregate_engine_logging: false,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
                         log_stats_interval: None,
+                        compute_nans_in_logits: false,
+                        raise_on_logit_nans: false,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
                         http_max_request_body_size: None,
@@ -1431,6 +1434,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         config.engine_core.log_stats_interval,
         Some(Duration::from_secs(10))
     );
+    assert!(!config.engine_core.compute_nans_in_logits);
     assert!(!config.engine_core.disable_request_id_randomization);
     assert!(!config.server.api_server_options.skip_model_name_validation);
     assert_eq!(
@@ -1438,7 +1442,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         Some(32 * 1024 * 1024)
     );
 
-    // Set through `VLLM_LOG_STATS_INTERVAL`,
+    // Set through `VLLM_LOG_STATS_INTERVAL`, `VLLM_COMPUTE_NANS_IN_LOGITS`,
     // `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`,
     // `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`,
     // `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`,
@@ -1448,6 +1452,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     let config = parse(&[
         "--log-stats-interval",
         "2.5",
+        "--compute-nans-in-logits",
+        "1",
         "--disable-request-id-randomization",
         "1",
         "--keep-alive-on-engine-death",
@@ -1474,6 +1480,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         config.engine_core.log_stats_interval,
         Some(Duration::from_millis(2500))
     );
+    assert!(config.engine_core.compute_nans_in_logits);
     assert!(config.engine_core.disable_request_id_randomization);
     assert!(config.server.api_server_options.skip_model_name_validation);
     assert_eq!(
@@ -1496,6 +1503,14 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         config.server.api_server_options.request_body_limit_bytes,
         None
     );
+    // Like `vllm.envs`, raising on NaNs in logits implies computing them.
+    let config = parse(&[
+        "--compute-nans-in-logits",
+        "0",
+        "--raise-on-logit-nans",
+        "1",
+    ]);
+    assert!(config.engine_core.compute_nans_in_logits);
 
     for invalid in [
         ["--http-max-request-body-size", "32MiB"],
@@ -1520,6 +1535,8 @@ fn args_json_reads_env_only_settings() {
 
     let args = parse("").unwrap();
     assert_eq!(args.log_stats_interval(), Some(Duration::from_secs(10)));
+    assert!(!args.compute_nans_in_logits);
+    assert!(!args.raise_on_logit_nans);
     assert!(!args.disable_request_id_randomization);
     assert!(!args.keep_alive_on_engine_death);
     assert!(!args.api_server_options().skip_model_name_validation);
@@ -1533,7 +1550,8 @@ fn args_json_reads_env_only_settings() {
     );
 
     let args = parse(
-        r#","log_stats_interval":0.5,"disable_request_id_randomization":true,
+        r#","log_stats_interval":0.5,"compute_nans_in_logits":true,
+        "raise_on_logit_nans":true,"disable_request_id_randomization":true,
         "keep_alive_on_engine_death":true,"http_max_request_body_size":1048576,
         "skip_model_name_validation":true,"server_dev_mode":true,
         "allow_runtime_lora_updating":true,"max_n_sequences":8,
@@ -1541,6 +1559,8 @@ fn args_json_reads_env_only_settings() {
     )
     .unwrap();
     assert_eq!(args.log_stats_interval(), Some(Duration::from_millis(500)));
+    assert!(args.compute_nans_in_logits);
+    assert!(args.raise_on_logit_nans);
     assert!(args.disable_request_id_randomization);
     assert!(args.keep_alive_on_engine_death);
     assert!(args.api_server_options().skip_model_name_validation);
@@ -3444,7 +3464,6 @@ fn noop_args_are_accepted() {
         "Qwen/Qwen3-0.6B",
         "--disable-fastapi-docs",
         "--enable-offline-docs",
-        "--aggregate-engine-logging",
         "--uvicorn-log-level",
         "debug",
     ])
@@ -3460,9 +3479,58 @@ fn noop_args_are_accepted() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"aggregate_engine_logging":true,"uvicorn_log_level":"debug"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","disable_fastapi_docs":true,"enable_offline_docs":true,"uvicorn_log_level":"debug"}"#,
     ])
     .expect("no-op fields are accepted");
+}
+
+/// `--aggregate-engine-logging` reaches the frontend config on both the
+/// `vllm-rs serve` and the `--args-json` paths.
+#[test]
+fn aggregate_engine_logging_reaches_frontend_config() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--aggregate-engine-logging",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    let serve_config =
+        args.to_engine_core_config("tcp://127.0.0.1:62100".to_string(), &topology(&args));
+    assert!(serve_config.aggregate_engine_logging);
+
+    let frontend_config = |args_json: &str| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            args_json,
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        args.into_config().unwrap()
+    };
+    assert!(
+        frontend_config(r#"{"model_tag":"Qwen/Qwen3-0.6B","aggregate_engine_logging":true}"#)
+            .engine_core
+            .aggregate_engine_logging
+    );
+    assert!(
+        !frontend_config(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#)
+            .engine_core
+            .aggregate_engine_logging
+    );
 }
 
 /// `--custom-histogram-buckets` reaches the frontend config on both the
@@ -4563,10 +4631,13 @@ fn serve_args_accept_handshake_aliases() {
                         fingerprint_mode: Full,
                         fingerprint_value: None,
                         disable_log_stats: false,
+                        aggregate_engine_logging: false,
                         custom_histogram_buckets: CustomHistogramBuckets(
                             {},
                         ),
                         log_stats_interval: None,
+                        compute_nans_in_logits: false,
+                        raise_on_logit_nans: false,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
                         http_max_request_body_size: None,
@@ -5009,6 +5080,8 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 log_stats_interval: Some(
                     10s,
                 ),
+                compute_nans_in_logits: false,
+                aggregate_engine_logging: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
@@ -5173,6 +5246,8 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 log_stats_interval: Some(
                     10s,
                 ),
+                compute_nans_in_logits: false,
+                aggregate_engine_logging: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
@@ -5447,6 +5522,8 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 log_stats_interval: Some(
                     10s,
                 ),
+                compute_nans_in_logits: false,
+                aggregate_engine_logging: false,
                 custom_histogram_buckets: CustomHistogramBuckets(
                     {},
                 ),
