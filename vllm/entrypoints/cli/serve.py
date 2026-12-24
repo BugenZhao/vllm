@@ -511,7 +511,11 @@ def run_multi_api_server(args: argparse.Namespace):
                 timeout=None if timeout is None else _API_SERVER_FLUSH_S
             )
         else:
-            api_server_manager.shutdown(timeout=timeout)
+            # vllm-rs aborts what is left at the drain deadline and keeps
+            # serving for `_ENGINE_TEARDOWN_S` so those aborts reach clients.
+            api_server_manager.shutdown(
+                timeout=timeout + _ENGINE_TEARDOWN_S if timeout else timeout
+            )
             if local_engine_manager:
                 local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
         if coordinator:
