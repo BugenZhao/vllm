@@ -3,20 +3,29 @@
 
 use vllm_tokenizer::DecodedText;
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::seq;
+use winnow::combinator::{opt, seq};
 use winnow::error::{ModalResult, StrContext};
 use winnow::prelude::*;
 use winnow::token::literal;
+use xgrammar_structural_tag::NormalizedToolChoice;
+use xgrammar_structural_tag::format::{Format, TagFormat, TriggeredTagsFormat};
+use xgrammar_structural_tag::tool::{BuilderToolChoice, FunctionToolParam, function_parameters};
 
 use super::{
     JsonToolCallConfig, JsonToolCallEvent, JsonToolCallWhitespace, JsonToolInput,
-    argument_delta_event, tool_call_header_event,
+    argument_delta_event, json_key, tool_call_arguments_start, tool_call_name_field,
+    tool_call_object_start,
 };
+use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::utils::{JsonObjectScanState, parse_buffered_event};
 use crate::tool::{
-    Result, StructuralTagBuilder, Tool, ToolCallDelta, ToolParser, ToolParserContext,
-    ToolParserError, ToolParserOutput,
+    Result, Tool, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError, ToolParserOutput,
 };
+
+/// Text a call object starts with, up to its name.
+///
+/// Llama 3.3 often writes the `type` field that the other versions leave out.
+const CALL_PREFIXES: [&str; 2] = [r#"{"name": "#, r#"{"type": "function", "name": "#];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LlamaJsonMode {
@@ -41,6 +50,13 @@ enum LlamaJsonEvent {
 ///
 /// ```text
 /// {"name":"get_weather","parameters":{"location":"Tokyo"}}; {"name":"add","parameters":{"x":1,"y":2}}
+/// ```
+///
+/// Llama 3.3 often writes `"type": "function"` before `name`, so that optional
+/// leading field is accepted. Other key orders are rejected.
+///
+/// ```text
+/// {"type": "function", "name": "get_weather", "parameters": {"location": "Tokyo"}}
 /// ```
 ///
 /// Arguments are already OpenAI-style JSON text, so they are streamed as raw
@@ -137,8 +153,32 @@ impl Llama3JsonToolParser {
 }
 
 impl ToolParser for Llama3JsonToolParser {
-    fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
-        Some(xgrammar_structural_tag::Model::Llama.builder())
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        let Some(NormalizedToolChoice {
+            function_tools,
+            choice,
+            ..
+        }) = output_grammar::normalize_tool_choice(ctx)?
+        else {
+            return Ok(None);
+        };
+        // An `auto` allowed-tools choice may list no tool.
+        if function_tools.is_empty() {
+            return Ok(None);
+        }
+
+        let calls = function_tools.iter().flat_map(call_tags);
+        if choice.is_forced() {
+            return Ok(Some(Format::or(calls.map(Format::Tag).collect())));
+        }
+        let mut format = TriggeredTagsFormat::new(&CALL_PREFIXES, calls.collect())
+            .with_excludes(&["<think>", "</think>"])
+            .with_stop_after_first(!ctx.parallel_tool_calls);
+        format.at_least_one = choice == BuilderToolChoice::Required;
+        Ok(Some(Format::TriggeredTags(format)))
     }
 
     fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
@@ -188,6 +228,18 @@ impl ToolParser for Llama3JsonToolParser {
     }
 }
 
+/// Build the grammar of one call to `tool`, once per way to start the object.
+fn call_tags(tool: &FunctionToolParam) -> [TagFormat; 2] {
+    let encoded_name = serde_json::to_string(&tool.function.name).expect("valid JSON string");
+    CALL_PREFIXES.map(|prefix| {
+        TagFormat::new(
+            format!(r#"{prefix}{encoded_name}, "parameters": "#),
+            Format::json_schema(function_parameters(&tool.function)),
+            "}",
+        )
+    })
+}
+
 /// Parse a Llama JSON event for the current parser mode.
 fn parse_next_llama_json_event(
     input: &mut JsonToolInput<'_>,
@@ -216,12 +268,29 @@ fn llama_tool_call_header_event(input: &mut JsonToolInput<'_>) -> ModalResult<Ll
         arguments_key: &["parameters"],
     };
 
-    match tool_call_header_event(input, CONFIG)? {
-        JsonToolCallEvent::ToolCallHeader { function_name } => {
-            Ok(LlamaJsonEvent::ToolCallHeader { function_name })
-        }
-        _ => unreachable!("tool_call_header_event only emits ToolCallHeader"),
-    }
+    tool_call_object_start(input, CONFIG)?;
+    opt(type_function_field).parse_next(input)?;
+    let function_name = tool_call_name_field(input, CONFIG)?;
+    tool_call_arguments_start(input, CONFIG)?;
+    Ok(LlamaJsonEvent::ToolCallHeader { function_name })
+}
+
+/// Parse a leading `"type": "function",` field.
+///
+/// Llama 3.3 often writes this field before `name`.
+fn type_function_field(input: &mut JsonToolInput<'_>) -> ModalResult<()> {
+    seq!(
+        _: |input: &mut JsonToolInput<'_>| json_key(input, "type"),
+        _: ws0,
+        _: literal(":"),
+        _: ws0,
+        _: literal("\"function\""),
+        _: ws0,
+        _: literal(","),
+        _: ws0,
+    )
+    .void()
+    .parse_next(input)
 }
 
 /// Parse one event inside a Llama JSON arguments payload.
@@ -261,13 +330,17 @@ fn after_call_event(input: &mut JsonToolInput<'_>) -> ModalResult<LlamaJsonEvent
 #[cfg(test)]
 mod tests {
     use expect_test::expect;
+    use serde_json::json;
     use thiserror_ext::AsReport;
+    use xgrammar_structural_tag::ToolChoice;
 
     use super::Llama3JsonToolParser;
+    use crate::output_grammar::test_utils::outline;
+    use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
     use crate::tool::test_utils::{
         collect_stream, skipped_special_token, split_by_chars, test_tools,
     };
-    use crate::tool::{ToolParser, ToolParserOutput, ToolParserTestExt as _};
+    use crate::tool::{Tool, ToolParser, ToolParserOutput, ToolParserTestExt as _};
 
     fn build_tool_call(function_name: &str, parameters: &str) -> String {
         format!(r#"{{"name":"{function_name}","parameters":{parameters}}}"#)
@@ -428,6 +501,73 @@ mod tests {
         .assert_debug_eq(&output);
     }
 
+    /// Llama 3.3 often writes `"type": "function"` before `name`, although its chat
+    /// template asks for `name` first.
+    #[test]
+    fn llama_json_streaming_accepts_leading_type_function_at_every_chunk_size() {
+        let input = [
+            r#"{"type": "function", "name": "get_weather", "parameters": {"location": "Dallas"}}"#,
+            r#"{"type":"function","name":"add","parameters":{"x":4,"y":5}}"#,
+            &build_tool_call("get_weather", r#"{"location":"Tokyo"}"#),
+            r#"{
+  "type": "function",
+  "name": "add",
+  "parameters": {"x": 1, "y": 2}
+}"#,
+        ]
+        .join("; ");
+        let expected = Llama3JsonToolParser::new(&test_tools()).parse_complete(&input).unwrap();
+
+        expect![[r#"
+            ToolParserOutput {
+                events: [
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 0,
+                            name: Some(
+                                "get_weather",
+                            ),
+                            arguments: "{\"location\": \"Dallas\"}",
+                        },
+                    ),
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 1,
+                            name: Some(
+                                "add",
+                            ),
+                            arguments: "{\"x\":4,\"y\":5}",
+                        },
+                    ),
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 2,
+                            name: Some(
+                                "get_weather",
+                            ),
+                            arguments: "{\"location\":\"Tokyo\"}",
+                        },
+                    ),
+                    ToolCall(
+                        ToolCallDelta {
+                            tool_index: 3,
+                            name: Some(
+                                "add",
+                            ),
+                            arguments: "{\"x\": 1, \"y\": 2}",
+                        },
+                    ),
+                ],
+            }
+        "#]]
+        .assert_debug_eq(&expected);
+        for size in 1..=input.chars().count() {
+            let mut parser = Llama3JsonToolParser::new(&test_tools());
+            let output = collect_stream(&mut parser, &split_by_chars(&input, size));
+            assert_eq!(output, expected, "chunk size {size}");
+        }
+    }
+
     #[test]
     fn llama_json_streaming_emits_argument_deltas() {
         let mut parser = Llama3JsonToolParser::new(&test_tools());
@@ -518,6 +658,42 @@ mod tests {
     }
 
     #[test]
+    fn llama_json_finish_fails_incomplete_type_field() {
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+        parser.parse_chunk(r#"{"type": "fun"#).unwrap();
+
+        let error = parser.finish().unwrap_err();
+
+        expect!["incomplete Llama JSON tool call"].assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn llama_json_rejects_other_type_value() {
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+        let error = parser
+            .parse_chunk(r#"{"type": "tool", "name": "get_weather", "parameters": {}}"#)
+            .unwrap_err();
+
+        expect![[r#"
+            tool parser parsing failed: near "{\"type\": \"tool\", \"name\": \"get_weather\", \"parameters\": {}}": invalid Llama JSON
+            expected `name`"#]]
+        .assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn llama_json_rejects_type_after_name() {
+        let mut parser = Llama3JsonToolParser::new(&test_tools());
+        let error = parser
+            .parse_chunk(r#"{"name": "get_weather", "type": "function", "parameters": {}}"#)
+            .unwrap_err();
+
+        expect![[r#"
+            tool parser parsing failed: near "{\"name\": \"get_weather\", \"type\": \"function\", \"parameters\": {}}": invalid Llama JSON
+            expected `parameters`"#]]
+        .assert_eq(&error.to_report_string());
+    }
+
+    #[test]
     fn llama_json_malformed_field_order_fails_fast() {
         let mut parser = Llama3JsonToolParser::new(&test_tools());
         let error = parser.parse_chunk(r#"{"parameters":{},"name":"get_weather"}"#).unwrap_err();
@@ -540,5 +716,58 @@ mod tests {
 
         expect![[r#"tool parser parsing failed: near " trailing": invalid Llama JSON"#]]
             .assert_eq(&error.to_report_string());
+    }
+
+    /// The grammar constrains every call header the parser accepts in the
+    /// model's own spacing, so a strict tool stays strict in both.
+    #[test]
+    fn llama_json_output_grammar_covers_both_call_prefixes() {
+        let tools = [("search", "query", "string"), ("add", "x", "integer")].map(
+            |(name, parameter, parameter_type)| Tool {
+                name: name.to_string(),
+                description: None,
+                parameters: json!({
+                    "type": "object",
+                    "properties": { parameter: { "type": parameter_type } },
+                    "required": [parameter]
+                }),
+                strict: Some(true),
+                defer_loading: None,
+            },
+        );
+        let build = |tool_choice: ToolChoice, parallel_tool_calls| {
+            let format = Llama3JsonToolParser::new(&tools)
+                .build_call_format(&OutputGrammarContext {
+                    tools: &tools,
+                    tool_choice: &tool_choice,
+                    tool_strict_level: ToolStrictLevel::Auto,
+                    parallel_tool_calls,
+                    answer: None,
+                    commentary: None,
+                })
+                .unwrap()
+                .unwrap();
+            outline(&format)
+        };
+
+        expect![[r#"
+            triggered_tags [`{"name": `, `{"type": "function", "name": `] excluding [`<think>`, `</think>`]
+              tag `{"name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"type": "function", "name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"name": "add", "parameters": ` json({ x: integer }) `}`
+              tag `{"type": "function", "name": "add", "parameters": ` json({ x: integer }) `}`
+        "#]].assert_eq(&build(ToolChoice::auto(), true));
+        expect![[r#"
+            triggered_tags [`{"name": `, `{"type": "function", "name": `] excluding [`<think>`, `</think>`] at_least_one stop_after_first
+              tag `{"name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"type": "function", "name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"name": "add", "parameters": ` json({ x: integer }) `}`
+              tag `{"type": "function", "name": "add", "parameters": ` json({ x: integer }) `}`
+        "#]].assert_eq(&build(ToolChoice::required(), false));
+        expect![[r#"
+            or
+              tag `{"name": "search", "parameters": ` json({ query: string }) `}`
+              tag `{"type": "function", "name": "search", "parameters": ` json({ query: string }) `}`
+        "#]].assert_eq(&build(ToolChoice::function("search"), true));
     }
 }
