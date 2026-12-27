@@ -23,6 +23,8 @@ pub enum SamplingParamsError {
          ({prompt_len}), inclusive, got {value}"
     )]
     RoutedExpertsPromptStartOutOfRange { value: u32, prompt_len: u32 },
+    #[error("aux_output_end must be zero or at least aux_output_start")]
+    AuxOutputEndBeforeStart,
 }
 
 impl SamplingParamsError {
@@ -32,6 +34,7 @@ impl SamplingParamsError {
             Self::NotFinite { parameter, .. } | Self::OutOfRange { parameter, .. } => parameter,
             Self::InvalidMaxTokens => "max_tokens",
             Self::RoutedExpertsPromptStartOutOfRange { .. } => "routed_experts_prompt_start",
+            Self::AuxOutputEndBeforeStart => "aux_output_end",
         }
     }
 }
@@ -101,6 +104,14 @@ pub(crate) fn validate_explicit_sampling_params(
     }
     if params.max_tokens == Some(0) {
         return Err(SamplingParamsError::InvalidMaxTokens);
+    }
+    // The engine checks this range while decoding the request, where a failure
+    // is not reported as an error of the request.
+    if params
+        .aux_output_end
+        .is_some_and(|end| end != 0 && end < params.aux_output_start.unwrap_or(0))
+    {
+        return Err(SamplingParamsError::AuxOutputEndBeforeStart);
     }
     Ok(())
 }

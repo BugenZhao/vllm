@@ -406,6 +406,8 @@ pub fn validate_beam_search_request(
         logprob_token_ids,
         structured_outputs,
         routed_experts_prompt_start,
+        aux_output_start,
+        aux_output_end,
         vllm_xargs,
     } = sampling_params;
 
@@ -466,6 +468,8 @@ pub fn validate_beam_search_request(
             "routed_experts_prompt_start",
             routed_experts_prompt_start.is_some(),
         ),
+        ("aux_output_start", aux_output_start.is_some()),
+        ("aux_output_end", aux_output_end.is_some()),
         (
             "vllm_xargs",
             vllm_xargs.as_ref().is_some_and(|args| !args.is_empty()),

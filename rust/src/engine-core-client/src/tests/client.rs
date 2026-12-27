@@ -174,6 +174,8 @@ fn sample_request_with_id(request_id: &str) -> EngineCoreRequest {
             eos_token_id: Some(151645),
             all_stop_token_ids: BTreeSet::from([151643, 151645]),
             routed_experts_prompt_start: 1,
+            aux_output_start: Some(1),
+            aux_output_end: Some(5),
             ..EngineCoreSamplingParams::for_test()
         }),
         arrival_time: 42.5,
@@ -4154,6 +4156,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
             skip_reading_prefix_cache: None,
             extra_args: None,
             routed_experts_prompt_start: 0,
+            aux_output_start: None,
+            aux_output_end: None,
             stream_interval: None,
         },
     );

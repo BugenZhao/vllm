@@ -241,6 +241,16 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
             field: "routed_experts_prompt_start",
         });
     }
+    if sampling_params.aux_output_start.is_some() {
+        return Err(Error::Unsupported {
+            field: "aux_output_start",
+        });
+    }
+    if sampling_params.aux_output_end.is_some() {
+        return Err(Error::Unsupported {
+            field: "aux_output_end",
+        });
+    }
 
     Ok(())
 }

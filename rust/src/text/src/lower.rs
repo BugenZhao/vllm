@@ -177,6 +177,8 @@ pub fn lower_sampling_params(
         structured_outputs,
         skip_reading_prefix_cache,
         routed_experts_prompt_start,
+        aux_output_start,
+        aux_output_end,
         vllm_xargs,
         stream_interval,
     } = sampling_params;
@@ -293,6 +295,8 @@ pub fn lower_sampling_params(
         skip_reading_prefix_cache,
         extra_args: vllm_xargs,
         routed_experts_prompt_start,
+        aux_output_start,
+        aux_output_end,
         stream_interval,
     };
     validate_resolved_sampling_params(&params)?;
@@ -890,6 +894,8 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                aux_output_start: None,
+                aux_output_end: None,
                 stream_interval: None,
             }
         "#]]
@@ -945,6 +951,8 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                aux_output_start: None,
+                aux_output_end: None,
                 stream_interval: None,
             }
         "#]]
@@ -1141,6 +1149,8 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                aux_output_start: None,
+                aux_output_end: None,
                 stream_interval: None,
             }
         "#]]
@@ -1217,6 +1227,8 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                aux_output_start: None,
+                aux_output_end: None,
                 stream_interval: None,
             }
         "#]]
@@ -1288,6 +1300,8 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                aux_output_start: None,
+                aux_output_end: None,
                 stream_interval: None,
             }
         "#]]
@@ -1841,6 +1855,8 @@ mod tests {
                 skip_reading_prefix_cache: None,
                 extra_args: None,
                 routed_experts_prompt_start: 0,
+                aux_output_start: None,
+                aux_output_end: None,
                 stream_interval: None,
             }
         "#]]
