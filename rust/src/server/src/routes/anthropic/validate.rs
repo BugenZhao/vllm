@@ -44,6 +44,17 @@ pub(super) fn validate_messages_input(input: &MessagesInput) -> Result<(), ApiEr
     if input.model.is_empty() {
         bail_invalid_request!(param = "model", "model must be non-empty");
     }
+    // Refused even under `--trust-request-chat-template`, as in Python: the
+    // template of these routes is the server's choice.
+    let nested_template = (input.chat_template_kwargs.as_ref())
+        .and_then(|kwargs| kwargs.get("chat_template"))
+        .is_some_and(|template| !template.is_null());
+    if input.chat_template.is_some() || nested_template {
+        bail_invalid_request!(
+            param = "chat_template",
+            "This endpoint does not support chat_template overrides."
+        );
+    }
     if let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &input.thinking
         && *budget_tokens < 1024
     {
