@@ -82,7 +82,7 @@ pub enum ResponseTextFormat {
         name: String,
         #[serde(default)]
         description: Option<String>,
-        schema: Value,
+        schema: Map<String, Value>,
         #[serde(default)]
         strict: Option<bool>,
     },

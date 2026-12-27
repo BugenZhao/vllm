@@ -68,15 +68,14 @@ pub(super) fn prepare_chat_request(
     let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
     let (response_format, structured_outputs) = match format {
         Some(OutputFormat::JsonSchema { schema }) => {
-            let params = StructuredOutputsParams::json(Value::Object(schema));
-            params.validate().map_err(|error| {
-                ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
-            })?;
-            let schema = params.constraint.as_json().expect("constructed with a JSON schema");
             let format = json!({
                 "type": "json_schema",
                 "json_schema": {"name": "json_schema", "schema": schema},
             });
+            let params = StructuredOutputsParams::json(schema);
+            params.validate().map_err(|error| {
+                ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
+            })?;
             (Some(format), Some(params))
         }
         None => (None, None),

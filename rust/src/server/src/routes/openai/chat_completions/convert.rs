@@ -775,64 +775,6 @@ mod tests {
     }
 
     #[test]
-    fn prepare_chat_request_rejects_empty_json_schema() {
-        let mut request = base_request();
-        request.response_format = Some(ResponseFormat::JsonSchema {
-            json_schema: JsonSchemaFormat {
-                name: "answer".to_string(),
-                description: None,
-                schema: json!("  "),
-                strict: None,
-            },
-        });
-
-        let error = prepare_chat_request(
-            request,
-            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-            ResolvedRequestContext::default(),
-        )
-        .unwrap_err();
-
-        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-        assert!(
-            error
-                .to_error_response()
-                .error
-                .message
-                .contains("json cannot be an empty string")
-        );
-    }
-
-    #[test]
-    fn prepare_chat_request_rejects_non_object_json_schema() {
-        let mut request = base_request();
-        request.response_format = Some(ResponseFormat::JsonSchema {
-            json_schema: JsonSchemaFormat {
-                name: "answer".to_string(),
-                description: None,
-                schema: json!(true),
-                strict: None,
-            },
-        });
-
-        let error = prepare_chat_request(
-            request,
-            &served(&["Qwen/Qwen1.5-0.5B-Chat"]),
-            ResolvedRequestContext::default(),
-        )
-        .unwrap_err();
-
-        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
-        assert!(
-            error
-                .to_error_response()
-                .error
-                .message
-                .contains("must be a JSON object or a string")
-        );
-    }
-
-    #[test]
     fn prepare_chat_request_rejects_deeply_nested_json_schema() {
         let schema = (1..65).fold(
             json!({"type": "string"}),
@@ -1065,7 +1007,10 @@ mod tests {
                         "answer": {"type": "string"}
                     },
                     "required": ["answer"]
-                }),
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
                 strict: Some(true),
             },
         };

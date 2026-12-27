@@ -220,11 +220,12 @@ impl ToolCallMixVariant {
 
     fn structured_outputs(self) -> Option<StructuredOutputsParams> {
         (!matches!(self, Self::Auto | Self::Required | Self::Named)).then(|| {
-            StructuredOutputsParams::json(serde_json::json!({
+            let schema = serde_json::json!({
                 "type": "object",
                 "properties": { "answer": { "type": "string" } },
                 "required": ["answer"]
-            }))
+            });
+            StructuredOutputsParams::json(schema.as_object().unwrap().clone())
         })
     }
 

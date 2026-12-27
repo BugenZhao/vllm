@@ -741,22 +741,15 @@ async fn remote_llm_completion_stops_on_a_stop_string_without_a_worker_tokenizer
 #[serial]
 async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
     let schema = serde_json::json!({"type": "object", "properties": {"b": {}, "a": {}}});
+    let schema = schema.as_object().unwrap().clone();
     let tag = r#"{"type": "structural_tag", "format": {"type": "any_text"}}"#;
-    // The worker parses a schema sent as a string.
     let cases = [
-        (StructuredOutputsParams::json(schema.clone()), None),
-        (
-            StructuredOutputsParams::json(schema.to_string().into()),
-            Some(StructuredOutputsParams::json(schema)),
-        ),
-        (StructuredOutputsParams::regex("a+"), None),
-        (
-            StructuredOutputsParams::choice(vec!["yes".into(), "no".into()]),
-            None,
-        ),
-        (StructuredOutputsParams::grammar("root ::= \"a\""), None),
-        (StructuredOutputsParams::json_object(), None),
-        (StructuredOutputsParams::structural_tag(tag), None),
+        StructuredOutputsParams::json(schema),
+        StructuredOutputsParams::regex("a+"),
+        StructuredOutputsParams::choice(vec!["yes".into(), "no".into()]),
+        StructuredOutputsParams::grammar("root ::= \"a\""),
+        StructuredOutputsParams::json_object(),
+        StructuredOutputsParams::structural_tag(tag),
     ];
     let (received_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
     let num_requests = cases.len();
@@ -787,7 +780,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
     .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
 
-    for (sent, parsed) in cases {
+    for sent in cases {
         let mut request = TextRequest::for_test();
         request.sampling_params.structured_outputs = Some(sent.clone());
         request.sampling_params.stream_interval = NonZeroU32::new(4);
@@ -800,7 +793,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
 
         let request = received.recv().await.expect("engine request");
         let structured_outputs = request.sampling_params.unwrap().structured_outputs.unwrap();
-        assert_eq!(structured_outputs.params, parsed.unwrap_or(sent));
+        assert_eq!(structured_outputs.params, sent);
         assert_eq!(request.reasoning_ended, Some(false));
     }
     engine_task.await.expect("mock engine task");

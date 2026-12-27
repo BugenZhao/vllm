@@ -458,9 +458,7 @@ mod tests {
         let structured = processor
             .prepare(TextRequest {
                 sampling_params: SamplingParams {
-                    structured_outputs: Some(StructuredOutputsParams::json(
-                        serde_json::json!({"type": "object"}),
-                    )),
+                    structured_outputs: Some(StructuredOutputsParams::json(Default::default())),
                     ..SamplingParams::default()
                 },
                 ..token_ids()

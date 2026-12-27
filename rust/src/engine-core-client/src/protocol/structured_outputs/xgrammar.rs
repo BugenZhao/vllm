@@ -24,10 +24,7 @@ const STRING_SUPPORTED_FORMATS: &[&str] = &[
 
 /// Port of Python's `has_xgrammar_unsupported_json_features`. xgrammar
 /// ignores these constraints rather than rejecting the schema.
-pub(super) fn has_unsupported_json_features(schema: &Value) -> bool {
-    let Some(obj) = schema.as_object() else {
-        return false;
-    };
+pub(super) fn has_unsupported_json_features(obj: &Map<String, Value>) -> bool {
     let types = schema_types(obj);
     let has_type = |name: &str| types.contains(&name);
 
@@ -76,8 +73,10 @@ pub(super) fn has_unsupported_json_features(schema: &Value) -> bool {
 
     // serde_json's parser recursion limit bounds this recursion.
     obj.values().any(|value| match value {
-        Value::Object(_) => has_unsupported_json_features(value),
-        Value::Array(items) => items.iter().any(has_unsupported_json_features),
+        Value::Object(schema) => has_unsupported_json_features(schema),
+        Value::Array(items) => {
+            items.iter().filter_map(Value::as_object).any(has_unsupported_json_features)
+        }
         _ => false,
     })
 }
@@ -121,7 +120,10 @@ mod tests {
             json!({"anyOf": [{"type": "integer", "multipleOf": 3}]}),
         ];
         for schema in unsupported {
-            assert!(has_unsupported_json_features(&schema), "{schema}");
+            assert!(
+                has_unsupported_json_features(schema.as_object().unwrap()),
+                "{schema}"
+            );
         }
 
         let supported = [
@@ -133,10 +135,13 @@ mod tests {
             json!({"type": "object", "propertyNames": {"pattern": "a"}}),
             json!({"type": "object", "propertyNames": {}, "unevaluatedProperties": true}),
             json!({"allOf": [{"type": "string"}]}),
-            json!(true),
+            json!({"anyOf": [true, {"type": "string"}]}),
         ];
         for schema in supported {
-            assert!(!has_unsupported_json_features(&schema), "{schema}");
+            assert!(
+                !has_unsupported_json_features(schema.as_object().unwrap()),
+                "{schema}"
+            );
         }
     }
 }

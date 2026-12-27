@@ -197,8 +197,7 @@ fn structured_output_to_proto(constraint: StructuredOutputConstraint) -> pb::Str
     use pb::structured_output::{Kind, StringChoices};
 
     let kind = match constraint {
-        StructuredOutputConstraint::Json(Value::String(schema)) => Kind::Json(schema),
-        StructuredOutputConstraint::Json(schema) => Kind::Json(schema.to_string()),
+        StructuredOutputConstraint::Json(schema) => Kind::Json(Value::Object(schema).to_string()),
         StructuredOutputConstraint::Regex(regex) => Kind::Regex(regex),
         StructuredOutputConstraint::Choice(choices) => Kind::Choice(StringChoices { choices }),
         StructuredOutputConstraint::Grammar(grammar) => Kind::Grammar(grammar),

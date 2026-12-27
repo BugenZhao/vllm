@@ -301,9 +301,9 @@ pub(super) fn structured_output_from_proto(
     };
     let params = match kind {
         Kind::Json(schema) => {
-            let json: serde_json::Value = serde_json::from_str(schema)
+            let schema = serde_json::from_str(schema)
                 .map_err(|e| Status::invalid_argument(format!("invalid json schema: {e}")))?;
-            StructuredOutputsParams::json(json)
+            StructuredOutputsParams::json(schema)
         }
         Kind::Regex(regex) => StructuredOutputsParams::regex(regex.clone()),
         Kind::Choice(choices) => StructuredOutputsParams::choice(choices.choices.clone()),
