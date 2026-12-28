@@ -132,6 +132,7 @@ fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
             enable_prompt_tokens_details: true,
+            enable_scale_out: true,
             ..Default::default()
         },
     );
@@ -1475,7 +1476,7 @@ async fn remote_llm_maps_worker_status_to_http() {
         unreachable: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null"#]].assert_eq(&lines.join("\n"));
 }
 
-/// What the frontend answers when a Chat request sets a field that `GrpcLlm`
+/// What the frontend answers when a request sets a field that `GrpcLlm`
 /// does not forward. The worker fails every call, so a request that reaches it
 /// shows up as a 500.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1489,23 +1490,45 @@ async fn remote_llm_rejects_unsupported_fields() {
         body[field] = value;
         body
     };
+    let generate = |sampling_params: serde_json::Value| json!({"token_ids": [11, 22], "sampling_params": sampling_params});
+    let chat_uri = "/v1/chat/completions";
+    let generate_uri = "/inference/v1/generate";
     let cases = [
-        ("n", with("n", json!(2)), None),
-        ("vllm_xargs", with("vllm_xargs", json!({"key": 1})), None),
+        ("n", chat_uri, with("n", json!(2)), None),
+        (
+            "vllm_xargs",
+            chat_uri,
+            with("vllm_xargs", json!({"key": 1})),
+            None,
+        ),
         (
             "kv_transfer_params",
+            chat_uri,
             with("kv_transfer_params", json!({"do_remote_decode": true})),
             None,
         ),
         (
             "X-data-parallel-rank",
+            chat_uri,
             base.clone(),
             Some(("X-data-parallel-rank", "1")),
         ),
+        (
+            "aux_output_start",
+            generate_uri,
+            generate(json!({"aux_output_start": 0})),
+            None,
+        ),
+        (
+            "aux_output_end",
+            generate_uri,
+            generate(json!({"aux_output_end": 0})),
+            None,
+        ),
     ];
     let mut lines = Vec::new();
-    for (name, body, header) in cases {
-        let mut request = json_request("/v1/chat/completions", &body);
+    for (name, uri, body, header) in cases {
+        let mut request = json_request(uri, &body);
         if let Some((key, value)) = header {
             request.headers_mut().insert(key, value.parse().expect("header value"));
         }
@@ -1528,7 +1551,9 @@ async fn remote_llm_rejects_unsupported_fields() {
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
         vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
         kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
-        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called""#]].assert_eq(&lines.join("\n"));
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: Internal: the worker was called"
+        aux_output_start: 400 BadRequestError param="aux_output_start" "`aux_output_start` is not supported"
+        aux_output_end: 400 BadRequestError param="aux_output_end" "`aux_output_end` is not supported""#]].assert_eq(&lines.join("\n"));
 }
 
 /// A worker whose model is shorter than the frontend's limit rejects a prompt

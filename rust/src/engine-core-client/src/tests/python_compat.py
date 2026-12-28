@@ -49,6 +49,8 @@ class EngineCoreSamplingParams(msgspec.Struct, dict=True, omit_defaults=True):
     _eos_token_id: int | None = None
     _all_stop_token_ids: set[int] = set()
     routed_experts_prompt_start: int = 0
+    aux_output_start: int | None = None
+    aux_output_end: int | None = None
     output_kind: RequestOutputKind = RequestOutputKind.DELTA
 
 
@@ -195,6 +197,8 @@ request = EngineCoreRequest(
         _eos_token_id=151645,
         _all_stop_token_ids={151643, 151645},
         routed_experts_prompt_start=1,
+        aux_output_start=1,
+        aux_output_end=5,
         output_kind=RequestOutputKind.FINAL_ONLY,
     ),
     pooling_params=None,

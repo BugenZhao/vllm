@@ -117,7 +117,7 @@ Example, span 16. Turn 1, `routed_experts_prompt_start` 0: a 40-token prompt and
 - **A start alone only trims the listing.** It says which rows the client already holds, and overrides `routed_experts_prompt_start`. KV and objects stay shared as in full collection. The first entry can start before `S`; `read_aux_tensors(..., token_ranges=[(start, end)])` selects exact positions.
 - **An end makes the objects private.** The KV of such a request has no shared objects, so only requests with an end, opt-out included, reuse it. They recompute the positions inside their window. In a trajectory that mixes turns with and without a window, send `aux_output_end=0` on the turns without one, so that all turns share KV.
 - **Rows outside a window are dropped on the GPU**, before the top-k projection and the host copy. The forward pass is unchanged.
-- **Object-store delivery is required**, and the Rust frontend rejects both fields.
+- **Object-store delivery is required.**
 
 ## Release
 

@@ -7093,6 +7093,64 @@ async fn generate_rejects_stop_strings_on_an_engine_that_writes_aux_objects() {
     }
 }
 
+/// The generate route forwards the auxiliary collection window to the engine,
+/// which applies it. An end of 0 stores nothing whatever the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn generate_forwards_aux_output_window_to_engine() {
+    for (sampling_params, expected) in [
+        (json!({}), (None, None)),
+        (json!({"aux_output_start": 5}), (Some(5), None)),
+        (json!({"aux_output_end": 5}), (None, Some(5))),
+        (
+            json!({"aux_output_start": 1, "aux_output_end": 5}),
+            (Some(1), Some(5)),
+        ),
+        (
+            json!({"aux_output_start": 5, "aux_output_end": 5}),
+            (Some(5), Some(5)),
+        ),
+        (
+            json!({"aux_output_start": 5, "aux_output_end": 0}),
+            (Some(5), Some(0)),
+        ),
+    ] {
+        let mut ready = default_ready_response();
+        ready.writes_aux_objects = true;
+        let (chat, engine_task) = test_models_with_ready_engine_outputs_and_backend(
+            b"engine-generate-aux-output-window",
+            ready,
+            |request_id| engine_outputs_for_request(request_id, default_stream_output_specs()),
+            move |request| {
+                let params = request.sampling_params.as_ref().expect("sampling params");
+                assert_eq!((params.aux_output_start, params.aux_output_end), expected);
+            },
+            Arc::new(FakeChatBackend::new()),
+        )
+        .await;
+        let mut app = build_router_with_gates(
+            Arc::new(AppState::new(
+                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+                chat,
+            )),
+            RouteGates {
+                scale_out: true,
+                ..RouteGates::default()
+            },
+        );
+
+        let (status, json) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({"token_ids": [11, 22], "sampling_params": sampling_params}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{sampling_params}: {json}");
+        engine_task.finish().await;
+    }
+}
+
 /// Like Python's `output_mode="text"`, the generate route returns the decoded
 /// text next to every generated token ID: the matched stop string is left out
 /// of the text, text that may begin it is held back while streaming, and
@@ -19208,6 +19266,22 @@ async fn request_validation_reports_canonical_param_across_routes() {
                 json!({"sampling_params": {"bad_words_token_ids": [[999_999]]}}),
             ),
             Some("bad_words_token_ids"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"aux_output_start": 5, "aux_output_end": 3}}),
+            ),
+            Some("aux_output_end"),
+        ),
+        (
+            "/inference/v1/generate",
+            with_patch(
+                generate_base.clone(),
+                json!({"sampling_params": {"aux_output_start": -1}}),
+            ),
+            Some("body.sampling_params.aux_output_start"),
         ),
         (
             "/inference/v1/generate",

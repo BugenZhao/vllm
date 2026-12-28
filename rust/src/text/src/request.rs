@@ -151,6 +151,14 @@ pub struct SamplingParams {
     /// Number of prompt tokens to skip from returned routed-expert data.
     /// `None` returns routing for the whole prompt.
     pub routed_experts_prompt_start: Option<u32>,
+    /// First absolute token position to list from the auxiliary object store.
+    /// Overrides `routed_experts_prompt_start`. Rows before it are still stored
+    /// unless `aux_output_end` is set.
+    pub aux_output_start: Option<u64>,
+    /// Store only the auxiliary rows of `[aux_output_start or 0,
+    /// aux_output_end)`, in objects private to this request. `None` stores
+    /// every row and 0 stores none.
+    pub aux_output_end: Option<u64>,
     /// Additional request parameters for custom extensions.
     ///
     /// Python's `SamplingParams` names this `extra_args`, which clients of the
@@ -195,6 +203,8 @@ impl Default for SamplingParams {
             structured_outputs: None,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: None,
+            aux_output_start: None,
+            aux_output_end: None,
             vllm_xargs: None,
             stream_interval: None,
         }

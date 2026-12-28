@@ -198,6 +198,8 @@ pub(super) fn prepare_chat_request(
             structured_outputs,
             skip_reading_prefix_cache: None,
             routed_experts_prompt_start: request.routed_experts_prompt_start,
+            aux_output_start: None,
+            aux_output_end: None,
             vllm_xargs: merge_kv_transfer_params(
                 merge_ec_transfer_params(
                     request.vllm_xargs.map(VllmXargs::into_inner),
