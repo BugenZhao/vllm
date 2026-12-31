@@ -69,6 +69,8 @@ pub type Step3ReasoningParser = DeepSeekR1ReasoningParser;
 pub type DeepSeekV41ReasoningParser = DeepSeekV3ReasoningParser;
 /// MiMo V2 uses bare `<think>...</think>` delimiters.
 pub type MiMoReasoningParser = DeepSeekV3ReasoningParser;
+/// Qwen4 uses bare `<think>...</think>` delimiters, which `<tool_call>` also ends.
+pub type Qwen4ReasoningParser = Glm47ReasoningParser;
 
 /// Result alias for reasoning parser operations.
 pub type Result<T> = std::result::Result<T, ReasoningError>;

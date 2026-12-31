@@ -167,11 +167,12 @@ mod tests {
     use vllm_text::output::{DecodedTextEvent, Finished};
     use vllm_text::tokenizer::DynTokenizer;
     use vllm_text::{DecodedText, SampledDelta};
-    use vllm_tokenizer::test_utils::TestTokenizer;
+    use vllm_tokenizer::Tokenizer as _;
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_ids};
     use xgrammar_structural_tag::format::Format;
 
     use super::{DefaultChatOutputProcessor, ResolvedParsers};
-    use crate::event::{AssistantMessageExt as _, ChatEvent};
+    use crate::event::{AssistantBlockKind, AssistantMessageExt as _, ChatEvent};
     use crate::output::ChatOutputProcessor;
     use crate::parser::unified::{HfTemplateError, ResponseTemplate};
     use crate::parser::{ParserSelection, ToolStrictLevel};
@@ -345,6 +346,39 @@ mod tests {
         );
     }
 
+    /// Run decoded `chunks` through `processor` as one finished generation.
+    async fn process_chunks(
+        processor: DefaultChatOutputProcessor,
+        chunks: Vec<DecodedText>,
+    ) -> Vec<ChatEvent> {
+        let last = chunks.len() - 1;
+        let decoded = stream::iter(chunks.into_iter().enumerate().map(move |(index, decoded)| {
+            Ok(DecodedTextEvent::TextDelta {
+                decoded,
+                sampled: SampledDelta::default(),
+                finished: (index == last).then(|| {
+                    Box::new(Finished {
+                        usage: vllm_llm::TokenUsage::default(),
+                        finish_reason: crate::FinishReason::Stop(None),
+                        kv_transfer_params: None,
+                        ec_transfer_params: None,
+                        spec_decode_metrics: None,
+                        weight_versions: None,
+                        routed_experts: None,
+                        aux_objects: None,
+                        timestamps: Default::default(),
+                    })
+                }),
+            })
+        }));
+        Box::new(processor)
+            .process(decoded.boxed())
+            .unwrap()
+            .map(|event| event.unwrap())
+            .collect()
+            .await
+    }
+
     #[tokio::test]
     async fn tool_choice_none_drops_parsed_tool_calls() {
         let tools = vec![ChatTool {
@@ -378,24 +412,8 @@ mod tests {
             )
             .unwrap();
             processor.initialize(&[]).unwrap();
-            let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
-                decoded: DecodedText::unattributed(text),
-                sampled: SampledDelta::default(),
-                finished: Some(Box::new(Finished {
-                    usage: vllm_llm::TokenUsage::default(),
-                    finish_reason: crate::FinishReason::Stop(None),
-                    kv_transfer_params: None,
-                    ec_transfer_params: None,
-                    spec_decode_metrics: None,
-                    weight_versions: None,
-                    routed_experts: None,
-                    aux_objects: None,
-                    timestamps: Default::default(),
-                })),
-            })]);
-            let events =
-                Box::new(processor).process(decoded.boxed()).unwrap().collect::<Vec<_>>().await;
-            let Some(Ok(ChatEvent::Done { message, .. })) = events.last() else {
+            let events = process_chunks(processor, vec![DecodedText::unattributed(text)]).await;
+            let Some(ChatEvent::Done { message, .. }) = events.last() else {
                 panic!("expected done");
             };
             let names = message.tool_calls().map(|call| call.name.clone()).collect::<Vec<_>>();
@@ -736,6 +754,101 @@ mod tests {
         )
         .unwrap();
         assert_eq!(request.decode_options.skip_special_tokens, Some(false));
+    }
+
+    #[tokio::test]
+    async fn qwen4_tool_call_token_ends_reasoning() {
+        let tokenizer = Arc::new(
+            TestTokenizer::new()
+                .with_special_token("<think>", 256)
+                .with_special_token("</think>", 257)
+                .with_special_token("<tool_call>", 258)
+                .with_special_token("</tool_call>", 259),
+        );
+        let tools = vec![ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } }
+            }),
+            strict: None,
+            defer_loading: None,
+        }];
+        let call = "<tool_call>\n<function=search>\n<parameter=query>\nvllm\n</parameter>\n\
+                    </function>\n</tool_call>";
+        let control = |text: &str| tokenizer.encode(text, false).unwrap();
+        let ordinary = |text: &str| tokenizer.encode_ordinary(text).unwrap();
+        let qwen4 = ParserSelection::Explicit("qwen4".to_string());
+
+        for (generated, reasoning, text, calls) in [
+            // The opener ends reasoning in place of `</think>`, and the
+            // newlines before it stay in reasoning.
+            (
+                [control("Let me check.\n\n"), control(call)].concat(),
+                "Let me check.\n\n".to_string(),
+                "",
+                vec![("search", r#"{"query": "vllm"}"#)],
+            ),
+            // The model quotes a call with ordinary tokens.
+            (
+                [ordinary(call), control("</think>Done.")].concat(),
+                call.to_string(),
+                "Done.",
+                vec![],
+            ),
+        ] {
+            let whole = vec![decode_ids(tokenizer.as_ref(), &generated)];
+            let streamed =
+                generated.iter().map(|&id| decode_ids(tokenizer.as_ref(), &[id])).collect();
+            for chunks in [whole, streamed] {
+                let mut request = ChatRequest {
+                    tool_context: ResolvedToolContext::new(
+                        &[],
+                        tools.clone(),
+                        Some(ChatToolChoice::Auto),
+                        true,
+                    )
+                    .unwrap(),
+                    ..ChatRequest::for_test()
+                };
+                let mut processor = new_processor(
+                    &mut request,
+                    "Qwen/Qwen4-35B-A3B",
+                    tokenizer.clone(),
+                    &qwen4,
+                    &qwen4,
+                    None,
+                )
+                .unwrap();
+                processor.initialize(&control("<think>")).unwrap();
+
+                let events = process_chunks(processor, chunks).await;
+
+                let mut streamed_reasoning = String::new();
+                for event in &events {
+                    if let ChatEvent::BlockDelta {
+                        kind: AssistantBlockKind::Reasoning,
+                        delta,
+                        ..
+                    } = event
+                    {
+                        streamed_reasoning.push_str(delta);
+                    }
+                }
+                assert_eq!(streamed_reasoning, reasoning);
+                let Some(ChatEvent::Done { message, .. }) = events.last() else {
+                    panic!("expected done");
+                };
+                assert_eq!(message.reasoning().as_deref(), Some(reasoning.as_str()));
+                assert_eq!(message.text(), text);
+                let parsed: Vec<_> = message
+                    .tool_calls()
+                    .map(|call| (call.name.as_str(), call.arguments.as_str()))
+                    .collect();
+                assert_eq!(parsed, calls);
+            }
+        }
     }
 
     #[test]

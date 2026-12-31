@@ -42,6 +42,10 @@ impl ReasoningParser for Glm47ReasoningParser {
         self.inner.initialize(prompt_token_ids)
     }
 
+    fn preserve_special_tokens(&self) -> bool {
+        self.inner.preserve_special_tokens()
+    }
+
     fn wrap_visible_format(
         &self,
         _ctx: &OutputGrammarContext<'_>,
