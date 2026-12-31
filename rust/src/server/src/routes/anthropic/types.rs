@@ -17,6 +17,8 @@ pub(in crate::routes) struct MessagesInput {
     pub(super) model: String,
     pub(super) messages: Vec<InputMessage>,
     pub(super) system: Option<TextContent>,
+    /// Accepted only to refuse it, see `validate_messages_input`.
+    pub(super) chat_template: Option<IgnoredAny>,
     pub(super) chat_template_kwargs: Option<HashMap<String, Value>>,
     pub(super) thinking: Option<ThinkingConfig>,
     pub(super) tools: Option<Vec<ClientTool>>,

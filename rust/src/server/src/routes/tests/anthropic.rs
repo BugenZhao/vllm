@@ -175,6 +175,41 @@ async fn count_tokens_validates_input_and_ignores_generation_options() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_and_count_tokens_reject_chat_template_overrides() {
+    let (mut app, _engine_task) = test_app().await;
+    let template = "{{ messages }}";
+    for (overrides, status) in [
+        (json!({"chat_template": template}), StatusCode::BAD_REQUEST),
+        (
+            json!({"chat_template_kwargs": {"chat_template": template}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"chat_template": null, "chat_template_kwargs": {"chat_template": null}}),
+            StatusCode::OK,
+        ),
+    ] {
+        let mut body = messages_request();
+        body.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+        let (actual, response) =
+            post_json(&mut app, "/v1/messages/count_tokens", body.clone()).await;
+        assert_eq!(actual, status, "{overrides}: {response}");
+        if status == StatusCode::OK {
+            continue;
+        }
+        let (actual, generate_response) = post_json(&mut app, "/v1/messages", body).await;
+        assert_eq!(actual, status, "{overrides}: {generate_response}");
+        assert_eq!(generate_response, response);
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("does not support chat_template overrides"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn messages_forwards_json_schema_to_engine() {
     let schema =
         json!({"type": "object", "properties": {"answer": {"const": 42}}, "required": ["answer"]});
