@@ -27,6 +27,7 @@ use super::{
 
 use super::engine_core::LogStatsInterval;
 use super::mm_cache::MmProcessorCacheType;
+use super::unsupported::Noop;
 use crate::command;
 use crate::frontend::model_registry;
 
@@ -327,6 +328,29 @@ fn serve_render_and_args_json_read_renderer_num_workers() {
     parse_runtime_args_json(&json("0")).unwrap_err();
 }
 
+/// The Rust frontend has no prefix token cache, so every server accepts and
+/// ignores its size, and `serve` does not pass it to the engine.
+#[test]
+fn renderer_prefix_token_cache_tokens_is_a_noop() {
+    let flags = ["--renderer-prefix-token-cache-tokens", "0"];
+    let parse = |subcommand| {
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        Cli::try_parse_from(args.chain(flags)).unwrap().command
+    };
+    let Command::Serve(serve) = parse("serve") else {
+        panic!("expected serve args");
+    };
+    assert!(!serve.managed_engine.python_args.iter().any(|arg| arg == flags[0]));
+    parse("render");
+
+    let args = r#"{"model_tag": "Qwen/Qwen3-0.6B", "renderer_prefix_token_cache_tokens": 0}"#;
+    let args = parse_runtime_args_json(args).unwrap();
+    assert_eq!(
+        args.server.model.renderer_prefix_token_cache_tokens,
+        Some(Noop)
+    );
+}
+
 #[test]
 fn render_args_build_config_with_tls() {
     let cli = Cli::try_parse_from([
@@ -439,6 +463,7 @@ fn serve_args_forward_python_flags_with_separator() {
                                 tokenizer_revision: None,
                                 hf_config_path: None,
                                 skip_tokenizer_init: false,
+                                renderer_prefix_token_cache_tokens: None,
                                 hf_token: None,
                                 use_modelscope: None,
                             },
@@ -4582,6 +4607,7 @@ fn serve_args_accept_handshake_aliases() {
                                 tokenizer_revision: None,
                                 hf_config_path: None,
                                 skip_tokenizer_init: false,
+                                renderer_prefix_token_cache_tokens: None,
                                 hf_token: None,
                                 use_modelscope: None,
                             },

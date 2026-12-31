@@ -13,7 +13,7 @@ use clap::builder::TypedValueParser as _;
 use serde::Deserialize;
 use vllm_text::backend::hf::{HfToken, ModelFileSources, ModelSource};
 
-use super::unsupported::Fixed;
+use super::unsupported::{Fixed, Noop};
 
 /// The model and the sources of its tokenizer and config files, mirroring
 /// Python's `ModelConfig`.
@@ -55,6 +55,13 @@ pub struct ModelArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub skip_tokenizer_init: bool,
+
+    /// Token ids that Python's renderer keeps in its prefix token cache, 0 to
+    /// turn it off. The cache only saves tokenization time, and the Rust
+    /// frontend has none, so this is a no-op.
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub renderer_prefix_token_cache_tokens: Option<Noop>,
 
     /// The token to use as HTTP bearer authorization for remote files. If
     /// `True`, will use the token generated when running `hf auth login`
