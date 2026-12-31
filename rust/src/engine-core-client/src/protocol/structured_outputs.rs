@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::borrow::Cow;
-
 use enum_as_inner::EnumAsInner;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 
@@ -44,20 +42,8 @@ impl StructuredOutputBackend {
             })
         };
         match (self, constraint) {
-            (Xgrammar, Json(schema)) => {
-                let schema = match schema {
-                    // `StructuredOutputsParams::validate` has already parsed it.
-                    Value::String(schema) => {
-                        Cow::Owned(serde_json::from_str(schema).unwrap_or_default())
-                    }
-                    schema => Cow::Borrowed(schema),
-                };
-                if xgrammar::has_unsupported_json_features(&schema) {
-                    return unsupported(
-                        "The provided JSON schema contains features not supported by xgrammar.",
-                    );
-                }
-                Ok(())
+            (Xgrammar, Json(schema)) if xgrammar::has_unsupported_json_features(schema) => {
+                unsupported("The provided JSON schema contains features not supported by xgrammar.")
             }
             (Guidance, StructuralTag(tag)) if !is_legacy_structural_tag(tag) => unsupported(
                 "The guidance structured outputs backend only supports structural tags \
@@ -88,8 +74,8 @@ fn is_legacy_structural_tag(tag: &str) -> bool {
 /// The single structured-output constraint selected for a request.
 #[derive(Debug, Clone, PartialEq, EnumAsInner)]
 pub enum StructuredOutputConstraint {
-    /// JSON schema (as a dict/object or JSON string) constraining the output.
-    Json(Value),
+    /// JSON schema constraining the output.
+    Json(Map<String, Value>),
     /// Regular expression the output must match.
     Regex(String),
     /// List of allowed output strings (the model must produce one of these).
@@ -128,8 +114,8 @@ pub struct StructuredOutputsParams {
 }
 
 impl StructuredOutputsParams {
-    pub fn json(json: Value) -> Self {
-        Self::from_constraint(StructuredOutputConstraint::Json(json))
+    pub fn json(schema: Map<String, Value>) -> Self {
+        Self::from_constraint(StructuredOutputConstraint::Json(schema))
     }
 
     pub fn regex(regex: impl Into<String>) -> Self {
@@ -168,28 +154,7 @@ impl StructuredOutputsParams {
                     message: "structured_outputs.grammar cannot be an empty string".to_string(),
                 })
             }
-            StructuredOutputConstraint::Json(Value::String(value)) => {
-                if value.trim().is_empty() {
-                    return Err(Error::InvalidStructuredOutputsParams {
-                        message: "structured_outputs.json cannot be an empty string".to_string(),
-                    });
-                }
-                let schema = serde_json::from_str::<Value>(value).map_err(|_| {
-                    Error::InvalidStructuredOutputsParams {
-                        message: "Invalid JSON grammar specification.".to_string(),
-                    }
-                })?;
-                nesting::check_json_schema(&schema)
-            }
-            StructuredOutputConstraint::Json(schema) => {
-                if !schema.is_object() {
-                    return Err(Error::InvalidStructuredOutputsParams {
-                        message: "structured_outputs.json must be a JSON object or a string"
-                            .to_string(),
-                    });
-                }
-                nesting::check_json_schema(schema)
-            }
+            StructuredOutputConstraint::Json(schema) => nesting::check_json_schema(schema),
             StructuredOutputConstraint::Choice(choice) if choice.is_empty() => {
                 Err(Error::InvalidStructuredOutputsParams {
                     message: "structured_outputs.choice cannot be empty".to_string(),
@@ -253,6 +218,7 @@ impl EngineCoreStructuredOutputsParams {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct WireStructuredOutputsParams {
+    /// A schema object, or a JSON string of one.
     json: Option<Value>,
     regex: Option<String>,
     choice: Option<Vec<String>>,
@@ -264,6 +230,21 @@ struct WireStructuredOutputsParams {
     disable_additional_properties: bool,
     whitespace_pattern: Option<String>,
     structural_tag: Option<String>,
+}
+
+/// Parse the wire form of a JSON schema.
+fn parse_json_schema(schema: Value) -> Result<Map<String, Value>> {
+    match schema {
+        Value::Object(schema) => Ok(schema),
+        Value::String(schema) => {
+            serde_json::from_str(&schema).map_err(|error| Error::InvalidStructuredOutputsParams {
+                message: format!("Invalid JSON grammar specification: {error}"),
+            })
+        }
+        _ => Err(Error::InvalidStructuredOutputsParams {
+            message: "structured_outputs.json must be a JSON object or a string".to_string(),
+        }),
+    }
 }
 
 impl TryFrom<WireStructuredOutputsParams> for StructuredOutputsParams {
@@ -290,7 +271,10 @@ impl TryFrom<WireStructuredOutputsParams> for StructuredOutputsParams {
             };
         }
 
-        insert_constraint!("json", raw.json.map(Json));
+        insert_constraint!(
+            "json",
+            raw.json.map(parse_json_schema).transpose()?.map(Json)
+        );
         insert_constraint!("regex", raw.regex.map(Regex));
         insert_constraint!("choice", raw.choice.map(Choice));
         insert_constraint!("grammar", raw.grammar.map(Grammar));
@@ -334,7 +318,7 @@ impl From<StructuredOutputsParams> for WireStructuredOutputsParams {
         };
 
         match params.constraint {
-            StructuredOutputConstraint::Json(json) => raw.json = Some(json),
+            StructuredOutputConstraint::Json(schema) => raw.json = Some(Value::Object(schema)),
             StructuredOutputConstraint::Regex(regex) => raw.regex = Some(regex),
             StructuredOutputConstraint::Choice(choice) => raw.choice = Some(choice),
             StructuredOutputConstraint::Grammar(grammar) => raw.grammar = Some(grammar),
@@ -419,65 +403,48 @@ mod tests {
     }
 
     #[test]
-    fn structured_outputs_rejects_empty_json_string() {
-        let error = serde_json::from_value::<StructuredOutputsParams>(serde_json::json!({
-            "json": "  ",
+    fn engine_core_receives_json_string_as_an_object() {
+        let params = serde_json::from_value(serde_json::json!({
+            "json": r#"{"type": "object", "properties": {"b": {}, "a": {}}}"#,
         }))
-        .unwrap_err();
+        .unwrap();
+        let params =
+            EngineCoreStructuredOutputsParams::new(params, StructuredOutputBackend::Xgrammar)
+                .unwrap();
 
-        assert!(error.to_string().contains("json cannot be an empty string"));
+        let bytes = rmp_serde::to_vec_named(&params).unwrap();
+        let payload: Value = rmp_serde::from_slice(&bytes).unwrap();
+        expect_test::expect![[
+            r#"{"json":{"type":"object","properties":{"b":{},"a":{}}},"_backend":"xgrammar"}"#
+        ]]
+        .assert_eq(&payload.to_string());
+    }
+
+    #[test]
+    fn structured_outputs_rejects_json_other_than_an_object() {
+        for (schema, expected) in [
+            (serde_json::json!("  "), "EOF while parsing"),
+            (serde_json::json!("not json"), "expected ident"),
+            (serde_json::json!("true"), "invalid type: boolean `true`"),
+            (serde_json::json!(true), "must be a JSON object or a string"),
+            (
+                serde_json::json!([true]),
+                "must be a JSON object or a string",
+            ),
+            (serde_json::json!(1), "must be a JSON object or a string"),
+        ] {
+            let error = serde_json::from_value::<StructuredOutputsParams>(
+                serde_json::json!({"json": schema}),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(expected), "{schema}: {error}");
+        }
     }
 
     #[test]
     fn validate_rejects_empty_grammar_from_constructor() {
         let error = StructuredOutputsParams::grammar("  ").validate().unwrap_err();
         assert!(error.to_string().contains("grammar cannot be an empty string"));
-    }
-
-    #[test]
-    fn validate_rejects_empty_json_string_from_constructor() {
-        let error = StructuredOutputsParams::json(Value::String("  ".to_string()))
-            .validate()
-            .unwrap_err();
-        assert!(error.to_string().contains("json cannot be an empty string"));
-    }
-
-    #[test]
-    fn validate_rejects_malformed_json_string() {
-        let error = StructuredOutputsParams::json(Value::String("not json".to_string()))
-            .validate()
-            .unwrap_err();
-        assert!(error.to_string().contains("Invalid JSON grammar specification."));
-    }
-
-    #[test]
-    fn validate_rejects_non_object_json_schemas() {
-        for schema in [
-            serde_json::json!(true),
-            serde_json::json!([true]),
-            serde_json::json!(1),
-        ] {
-            let error = serde_json::from_value::<StructuredOutputsParams>(
-                serde_json::json!({"json": schema}),
-            )
-            .unwrap_err();
-            assert!(
-                error.to_string().contains("must be a JSON object or a string"),
-                "{schema}: {error}"
-            );
-        }
-        for schema in [
-            serde_json::json!(true),
-            serde_json::json!([true]),
-            serde_json::json!(1),
-            serde_json::json!(null),
-        ] {
-            let error = StructuredOutputsParams::json(schema.clone()).validate().unwrap_err();
-            assert!(
-                error.to_string().contains("must be a JSON object or a string"),
-                "{schema}: {error}"
-            );
-        }
     }
 
     #[test]
@@ -494,24 +461,22 @@ mod tests {
 
     #[test]
     fn backend_rejects_json_features_xgrammar_ignores() {
-        let schema = serde_json::json!({ "type": "array", "uniqueItems": true });
-        for params in [
-            StructuredOutputsParams::json(schema.clone()),
-            StructuredOutputsParams::json(Value::String(schema.to_string())),
-        ] {
-            assert!(
-                EngineCoreStructuredOutputsParams::new(
-                    params.clone(),
-                    StructuredOutputBackend::Guidance
-                )
-                .is_ok(),
-                "guidance enforces {schema}"
-            );
-            let error =
-                EngineCoreStructuredOutputsParams::new(params, StructuredOutputBackend::Xgrammar)
-                    .unwrap_err();
-            assert!(error.to_string().contains("not supported by xgrammar"));
-        }
+        let params: StructuredOutputsParams = serde_json::from_value(serde_json::json!({
+            "json": { "type": "array", "uniqueItems": true },
+        }))
+        .unwrap();
+        assert!(
+            EngineCoreStructuredOutputsParams::new(
+                params.clone(),
+                StructuredOutputBackend::Guidance
+            )
+            .is_ok(),
+            "guidance enforces {params:?}"
+        );
+        let error =
+            EngineCoreStructuredOutputsParams::new(params, StructuredOutputBackend::Xgrammar)
+                .unwrap_err();
+        assert!(error.to_string().contains("not supported by xgrammar"));
     }
 
     #[test]
@@ -598,11 +563,10 @@ mod tests {
     fn validate_caps_json_schema_nesting() {
         for (depth, accepted) in [(64, true), (65, false)] {
             let schema = schema_nested(depth);
-            for params in [
-                StructuredOutputsParams::json(Value::String(schema.to_string())),
-                StructuredOutputsParams::json(schema),
-            ] {
-                let result = params.validate();
+            for schema in [Value::String(schema.to_string()), schema] {
+                let result = serde_json::from_value::<StructuredOutputsParams>(
+                    serde_json::json!({ "json": schema }),
+                );
                 if accepted {
                     assert!(result.is_ok(), "depth {depth}: {result:?}");
                 } else {

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
@@ -19,7 +19,7 @@ pub struct JsonSchemaFormat {
     pub description: Option<String>,
     /// The actual JSON schema object.
     #[serde(alias = "json_schema")]
-    pub schema: Value,
+    pub schema: Map<String, Value>,
     #[serde(default)]
     pub strict: Option<bool>,
 }
@@ -48,7 +48,7 @@ pub enum ResponseFormat {
     /// preserved without needing typed structs.
     StructuralTag {
         #[serde(flatten)]
-        extra: serde_json::Map<String, Value>,
+        extra: Map<String, Value>,
     },
 }
 
@@ -162,7 +162,12 @@ mod tests {
 
     #[test]
     fn rejects_non_object_json_schema_with_bad_request() {
-        for schema in [json!(true), json!([true]), json!(1)] {
+        for schema in [
+            json!(r#"{"type": "object"}"#),
+            json!(true),
+            json!([true]),
+            json!(1),
+        ] {
             let error = convert_from_response_format_value(
                 &Some(json!({
                     "type": "json_schema",
@@ -176,7 +181,7 @@ mod tests {
             let error = error.to_error_response().error;
             assert_eq!(error.param.as_deref(), Some("response_format"));
             assert!(
-                error.message.contains("must be a JSON object or a string"),
+                error.message.contains("expected a map"),
                 "{schema}: {}",
                 error.message
             );

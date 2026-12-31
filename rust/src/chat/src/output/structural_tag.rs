@@ -22,14 +22,12 @@ use crate::{Error, Result};
 /// options: no backend reads them per request, only from the engine config.
 ///
 /// Returns `None` when the constraint must stay on its own wire field, so the
-/// request keeps today's behavior: a JSON schema string or a structural tag
-/// that does not parse.
+/// request keeps today's behavior: a structural tag that does not parse.
 pub(crate) fn answer_format(params: &StructuredOutputsParams) -> Option<Format> {
     Some(match &params.constraint {
-        StructuredOutputConstraint::Json(Value::String(schema)) => {
-            Format::json_schema(serde_json::from_str(schema).ok()?)
+        StructuredOutputConstraint::Json(schema) => {
+            Format::json_schema(Value::Object(schema.clone()))
         }
-        StructuredOutputConstraint::Json(schema) => Format::json_schema(schema.clone()),
         StructuredOutputConstraint::JsonObject => Format::json_schema(json!({ "type": "object" })),
         StructuredOutputConstraint::Regex(pattern) => Format::regex(pattern),
         StructuredOutputConstraint::Choice(choices) => {
@@ -147,11 +145,7 @@ mod tests {
         let schema = json!({ "type": "object", "properties": { "a": { "type": "integer" } } });
         let cases = [
             (
-                StructuredOutputsParams::json(schema.clone()),
-                Format::json_schema(schema.clone()),
-            ),
-            (
-                StructuredOutputsParams::json(Value::String(schema.to_string())),
+                StructuredOutputsParams::json(schema.as_object().unwrap().clone()),
                 Format::json_schema(schema),
             ),
             (
@@ -232,7 +226,6 @@ mod tests {
     #[test]
     fn answer_format_leaves_other_constraints_on_their_wire_field() {
         let cases = [
-            StructuredOutputsParams::json(Value::String("{".to_string())),
             StructuredOutputsParams::structural_tag(r#"{"structures": [{"begin": "<a>"}]}"#),
             StructuredOutputsParams::structural_tag(r#"{"format": {"type": "unknown"}}"#),
         ];
@@ -245,7 +238,7 @@ mod tests {
     fn output_grammar_overwrites_answer_constraint() {
         let mut request = TextRequest::for_test();
         request.sampling_params.structured_outputs =
-            Some(StructuredOutputsParams::json(json!({ "type": "object" })));
+            Some(StructuredOutputsParams::json(Default::default()));
 
         let built = BuiltOutputGrammar::from_token_zero(Format::const_string("answer"));
         apply_output_grammar(&mut request, Some(built)).unwrap();

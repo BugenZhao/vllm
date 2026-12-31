@@ -504,7 +504,11 @@ mod tests {
         // Non-strict `auto` alone needs no grammar; with an answer constraint
         // the grammar holds the answer or a call.
         assert!(build(ChatToolChoice::Auto, None).is_none());
-        let json = || Some(StructuredOutputsParams::json(schema.clone()));
+        let json = || {
+            Some(StructuredOutputsParams::json(
+                schema.as_object().unwrap().clone(),
+            ))
+        };
         let built = build(ChatToolChoice::Auto, json()).unwrap();
         let Format::Or(branches) = built.format else {
             panic!("expected the calls or the answer, got {:?}", built.format);

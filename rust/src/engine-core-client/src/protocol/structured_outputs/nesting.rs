@@ -4,7 +4,7 @@
 //! Nesting cap on structured-output JSON, mirrored from Python's
 //! `check_json_nesting`.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 
@@ -18,8 +18,9 @@ const MAX_JSON_NESTING: usize = 64;
 const STRUCTURAL_TAG_WRAPPER_NESTING: usize = 16;
 
 /// Reject a JSON schema nested more than [`MAX_JSON_NESTING`] levels deep.
-pub(super) fn check_json_schema(schema: &Value) -> Result<()> {
-    ensure_within(exceeds(schema, MAX_JSON_NESTING))
+pub(super) fn check_json_schema(schema: &Map<String, Value>) -> Result<()> {
+    // The schema object itself is the first level.
+    ensure_within(schema.values().any(|value| exceeds(value, MAX_JSON_NESTING - 1)))
 }
 
 /// Reject a structural tag nested more than [`MAX_JSON_NESTING`] plus

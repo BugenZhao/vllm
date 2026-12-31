@@ -2571,6 +2571,11 @@ async fn unary_generate_invalid_structured_outputs_returns_invalid_argument() {
             Kind::Json(r#"{"type": "array", "uniqueItems": true}"#.to_string()),
             "not supported by xgrammar",
         ),
+        // A schema encoded twice is a JSON string, not an object.
+        (
+            Kind::Json(r#""{\"type\": \"object\"}""#.to_string()),
+            "invalid json schema",
+        ),
     ] {
         let status = client
             .generate(pb::GenerateRequest {

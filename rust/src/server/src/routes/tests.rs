@@ -3468,6 +3468,51 @@ async fn chat_and_completions_reject_response_format_with_structured_outputs() {
         /v1/completions -> 400 Bad Request {"error":{"message":"Cannot specify both structured_outputs and a non-text response_format.","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
 }
 
+/// A response format takes its schema only as an object, and the string form of
+/// `structured_outputs.json` must hold one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn json_schema_must_be_an_object() {
+    let schema = r#"{"type": "object"}"#;
+    let response_format =
+        json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}});
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let mut results = Vec::new();
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": messages, "response_format": response_format}),
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "hi", "response_format": response_format}),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "input": "hi",
+                "text": {"format": {"type": "json_schema", "name": "answer", "schema": schema}},
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": messages, "structured_outputs": {"json": "true"}}),
+        ),
+    ] {
+        // A fresh app per case: the mock engine answers one request, so an
+        // accepted request would leave the next one hanging.
+        let (mut app, engine_task) = test_app().await;
+        let (status, json) = post_json(&mut app, route, body).await;
+        results.push(format!("{route} -> {status} {json}"));
+        engine_task.abort_and_join().await;
+    }
+    expect_test::expect![[r#"
+        /v1/chat/completions -> 400 Bad Request {"error":{"message":"Failed to deserialize the JSON body into the target type: response_format: invalid type: string \"{\\\"type\\\": \\\"object\\\"}\", expected a map at line 1 column 152","type":"Bad Request","param":"body.response_format","code":400}}
+        /v1/completions -> 400 Bad Request {"error":{"message":"invalid response_format: invalid type: string \"{\\\"type\\\": \\\"object\\\"}\", expected a map","type":"BadRequestError","param":"response_format","code":400}}
+        /v1/responses -> 400 Bad Request {"error":{"message":"Failed to deserialize the JSON body into the target type: text.format: invalid type: string \"{\\\"type\\\": \\\"object\\\"}\", expected a map at line 1 column 104","type":"Bad Request","param":"body.text.format","code":400}}
+        /v1/chat/completions -> 400 Bad Request {"error":{"message":"invalid structured_outputs: invalid structured outputs params: Invalid JSON grammar specification: invalid type: boolean `true`, expected a map at line 1 column 4","type":"BadRequestError","param":"structured_outputs","code":400}}"#]].assert_eq(&results.join("\n"));
+}
+
 /// A request over a queue limit gets a retryable 503 before it reaches the
 /// engine, on both the text and the chat path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

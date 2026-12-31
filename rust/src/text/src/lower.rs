@@ -650,10 +650,12 @@ mod tests {
         let lower = |backend| {
             lower_sampling_params(
                 SamplingParams {
-                    structured_outputs: Some(StructuredOutputsParams::json(serde_json::json!({
-                        "type": "integer",
-                        "multipleOf": 2,
-                    }))),
+                    structured_outputs: Some(StructuredOutputsParams::json(
+                        serde_json::json!({ "type": "integer", "multipleOf": 2 })
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )),
                     ..Default::default()
                 },
                 SamplingHints::default(),
